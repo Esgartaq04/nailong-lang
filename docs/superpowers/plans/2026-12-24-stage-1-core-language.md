@@ -63,9 +63,9 @@ pub fn run_nailong(args: &[&str], stdin: &str) -> Result<RunResult, String>; // 
 pub fn progress() -> u32; // panics with a clear message unless the file holds 0 to 12
 ```
 
-- [ ] **Step 1: Create the crate.** Package `nailong`, version `0.1.0`, edition `2024`, and `[[test]] name = "runner", harness = false`. `src/lib.rs` has `pub fn parse(_source: &str) -> Result<(), String>` returning `Err("not built yet")`. `src/main.rs` prints `not built yet` to stderr and exits with 1.
+- [x] **Step 1: Create the crate.** Package `nailong`, version `0.1.0`, edition `2024`, and `[[test]] name = "runner", harness = false`. `src/lib.rs` has `pub fn parse(_source: &str) -> Result<(), String>` returning `Err("not built yet")`. `src/main.rs` prints `not built yet` to stderr and exits with 1.
 
-- [ ] **Step 2: Write failing tests in `tests/judge.rs`:**
+- [x] **Step 2: Write failing tests in `tests/judge.rs`:**
 
 | Test | Asserts |
 | --- | --- |
@@ -78,21 +78,21 @@ pub fn progress() -> u32; // panics with a clear message unless the file holds 0
 | `rejects_panic` | code 101 is `Err`, even if stderr contains the expected message |
 | `rejects_unexpected_error` | code 1 is `Err` when no error is expected |
 
-- [ ] **Step 3: Run `cargo test --test judge`.** Expected: fails to compile because the functions don't exist.
+- [x] **Step 3: Run `cargo test --test judge`.** Expected: fails to compile because the functions don't exist.
 
-- [ ] **Step 4: Implement `tests/common/mod.rs`.**
+- [x] **Step 4: Implement `tests/common/mod.rs`.**
   - Find the binary with `env!("CARGO_BIN_EXE_nailong")`, and use the crate root as the working directory.
   - `run_nailong` reads stdout and stderr on separate threads, so a chatty program can't block, and polls `try_wait` until the 10-second limit. On timeout it kills the process.
   - `judge` treats `\r\n` as `\n`. The first stderr line must start with `path:line:col: ` (any position if none is expected) and contain the message. Printed lines before an error are checked too.
 
-- [ ] **Step 5: Run `cargo test --test judge`.** Expected: 8 passed.
+- [x] **Step 5: Run `cargo test --test judge`.** Expected: 8 passed.
 
-- [ ] **Step 6: Write `tests/runner.rs`.** Folders and files run in name order.
+- [x] **Step 6: Write `tests/runner.rs`.** Folders and files run in name order.
   - Folders numbered up to `progress()` are required: print each failure with its path and reason, and exit with 1 if there are any.
   - Then run the next folder and print `next up: <path>: <reason>` for its first failure. If everything passes, print `folder NN passes: set tests/progress to NN`. Neither affects the exit code.
   - A test file with no expectation at all is a failure, which catches typos in the comments.
 
-- [ ] **Step 7: Add `hello.nl`:**
+- [x] **Step 7: Add `hello.nl`:**
 
 ```
 nailong main() {
@@ -100,9 +100,9 @@ nailong main() {
 }
 ```
 
-- [ ] **Step 8: Check both modes.** `cargo test` passes and shows `next up: tests/programs/01-expressions/hello.nl`. With `tests/progress` set to `1`, `cargo test` fails. Set it back to `0`.
+- [x] **Step 8: Check both modes.** `cargo test` passes and shows `next up: tests/programs/01-expressions/hello.nl`. With `tests/progress` set to `1`, `cargo test` fails. Set it back to `0`.
 
-- [ ] **Step 9: Commit** `Add crate skeleton and test runner`.
+- [x] **Step 9: Commit** `Add crate skeleton and test runner`.
 
 ### Task 2: Test programs 01 to 06
 
