@@ -59,6 +59,10 @@ pub fn parse_expectations(source: &str) -> Expectation {
 /// Compares a run of the program at `path` with what its comments expect.
 pub fn judge(path: &str, expected: &Expectation, actual: &RunResult) -> Result<(), String> {
     let stderr = actual.stderr.replace("\r\n", "\n");
+    // A panic on a second engine thread can be swallowed and still give the expected exit code.
+    if stderr.contains("panicked at") {
+        return Err(format!("nailong panicked, stderr {stderr:?}"));
+    }
     let code = if expected.error.is_some() { 1 } else { 0 };
     if actual.code != Some(code) {
         return Err(format!(
@@ -165,4 +169,17 @@ pub fn progress() -> u32 {
         Ok(number @ 0..=12) => number,
         _ => panic!("tests/progress must hold a number from 0 to 12, found {text:?}"),
     }
+}
+
+/// True, with a visible note, while `tests/progress` is below `from`.
+pub fn skipped_until(from: u32) -> bool {
+    let skipped = progress() < from;
+    if skipped {
+        // Written directly, because the test harness hides `println!` from passing tests.
+        let test = thread::current();
+        let name = test.name().unwrap_or("test");
+        writeln!(std::io::stdout(), "{name}: skipped until progress {from}")
+            .expect("cannot write to stdout");
+    }
+    skipped
 }
