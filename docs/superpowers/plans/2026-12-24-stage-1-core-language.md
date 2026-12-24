@@ -196,10 +196,10 @@ nailong main() {
 
 **Files:** Create `.github/workflows/ci.yml`, `.github/workflows/fuzz.yml`, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/parse.rs`
 
-- [ ] **Step 1: `ci.yml`** runs `cargo test` on every push, on `ubuntu-latest` and `windows-latest`.
-- [ ] **Step 2: Fuzz crate.** `fuzz/Cargo.toml` has an empty `[workspace]` table so the main crate ignores it, depends on `libfuzzer-sys` and `nailong` (path `..`), and defines the binary `parse`. The target takes `&str` and calls `let _ = nailong::parse(source);`.
-- [ ] **Step 3: `fuzz.yml`** starts manually (`workflow_dispatch`) on `ubuntu-latest`. It installs nightly and `cargo-fuzz`, runs `cargo +nightly fuzz run parse -- -max_total_time=3600`, and uploads `fuzz/artifacts` on failure. The job limit is 90 minutes.
-- [ ] **Step 4: Run `cargo test`, then commit** `Add CI and parser fuzzing`.
+- [x] **Step 1: `ci.yml`** runs `cargo test` on every push, on `ubuntu-latest` and `windows-latest`.
+- [x] **Step 2: Fuzz crate.** `fuzz/Cargo.toml` has an empty `[workspace]` table so the main crate ignores it, depends on `libfuzzer-sys` and `nailong` (path `..`), and defines the binary `parse`. The target takes `&str` and calls `let _ = nailong::parse(source);`.
+- [x] **Step 3: `fuzz.yml`** starts manually (`workflow_dispatch`) on `ubuntu-latest`. It installs nightly and `cargo-fuzz`, runs `cargo +nightly fuzz run parse -- -max_total_time=3600`, and uploads `fuzz/artifacts` on failure. The job limit is 90 minutes.
+- [x] **Step 4: Run `cargo test`, then commit** `Add CI and parser fuzzing`.
 - [ ] **Step 5: Ask the owner before pushing.** After the push, confirm CI passes on both systems. GitHub shows the manual fuzz button only once `fuzz.yml` is on `main`.
 
 ---
