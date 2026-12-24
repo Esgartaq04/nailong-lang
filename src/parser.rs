@@ -327,8 +327,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LeftBracket)?;
         let items = self.items(TokenKind::RightBracket)?;
         let mut rest = None;
-        // A rest needs at least one item before it.
-        if self.token.kind == TokenKind::Bar && !items.is_empty() {
+        if self.token.kind == TokenKind::Bar {
             let pos = self.advance()?.pos;
             rest = Some((pos, Box::new(self.expr()?)));
         }

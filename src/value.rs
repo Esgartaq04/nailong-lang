@@ -46,8 +46,16 @@ impl Drop for Closure {
 /// Puts `value` on `free`'s list if dropping it here could go deeper. Anything
 /// else is dropped at once, so an emptied holder allocates nothing.
 pub(crate) fn defer(value: Value, pending: &mut Vec<Value>) {
-    if matches!(value, Value::Closure(_) | Value::List(_)) {
-        pending.push(value);
+    // No `_` arm, here or in `free`: a new kind of value has to be placed.
+    match &value {
+        Value::List(list) if list.len() == 0 => {}
+        Value::Closure(_) | Value::List(_) => pending.push(value),
+        Value::Int(_)
+        | Value::Str(_)
+        | Value::Bool(_)
+        | Value::Nil
+        | Value::Function(_)
+        | Value::Builtin(_) => {}
     }
 }
 
@@ -65,7 +73,12 @@ pub(crate) fn free(mut pending: Vec<Value>) {
                 }
             }
             Value::List(list) => list.take_apart(&mut pending),
-            _ => {}
+            Value::Int(_)
+            | Value::Str(_)
+            | Value::Bool(_)
+            | Value::Nil
+            | Value::Function(_)
+            | Value::Builtin(_) => {}
         }
     }
 }
@@ -126,8 +139,13 @@ impl Value {
                         pending.push(Pair::Rests(left, right));
                         true
                     }
-                    // Values of different types are unequal.
-                    _ => false,
+                    // Values of different types are unequal. The left kinds are
+                    // all named, so that a new one can't end up here unnoticed.
+                    (
+                        Int(_) | Str(_) | Bool(_) | Nil | List(_) | Function(_) | Closure(_)
+                        | Builtin(_),
+                        _,
+                    ) => false,
                 },
                 // Lengths aren't compared first: `[f] == [f, f]` is an error.
                 Pair::Rests(left, right) => match (left.split(), right.split()) {
@@ -291,6 +309,14 @@ mod tests {
         });
     }
 
+    // Each link taken apart drops an empty tail, which must not allocate.
+    #[test]
+    fn an_empty_list_is_not_put_on_the_free_list() {
+        let mut pending = Vec::new();
+        defer(Value::List(List::default()), &mut pending);
+        assert!(pending.is_empty());
+    }
+
     #[test]
     fn long_and_deep_lists_are_freed_on_a_small_stack() {
         on_a_small_stack(|| {
@@ -304,7 +330,7 @@ mod tests {
             for level in 0..MANY {
                 chain = match level % 3 {
                     0 => list([chain.clone(), chain]),
-                    // Nested in the rest's place, after another item.
+                    // Nested as the second item.
                     1 => list([Value::Nil, chain]),
                     _ => closure(&function, vec![("a".into(), chain)]),
                 };
