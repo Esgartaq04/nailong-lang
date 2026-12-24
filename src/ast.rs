@@ -43,6 +43,22 @@ pub(crate) enum Expr {
         pos: Pos,
         args: Vec<Expr>,
     },
+    /// `if` and its `else if`s. They are a list, not nested in one another, so
+    /// a long chain doesn't make a deep tree.
+    If {
+        arms: Vec<IfArm>,
+        /// The `else` block. Empty without one, which gives the same `nil`.
+        otherwise: Vec<Line>,
+    },
+}
+
+/// One condition and the block it guards.
+#[derive(Debug)]
+pub(crate) struct IfArm {
+    /// Where the condition starts.
+    pub pos: Pos,
+    pub condition: Expr,
+    pub body: Vec<Line>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

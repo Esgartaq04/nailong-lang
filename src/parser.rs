@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{BinaryOp, Expr, Function, Line, Program};
+use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
 use crate::error::Error;
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::value::Value;
@@ -44,6 +44,8 @@ pub(crate) struct Parser<'a> {
     lexer: Lexer<'a>,
     /// The next token, not yet used.
     token: Token<'a>,
+    /// The line of the last token used.
+    previous_line: usize,
     depth: usize,
 }
 
@@ -54,6 +56,7 @@ impl<'a> Parser<'a> {
         Ok(Parser {
             lexer,
             token,
+            previous_line: 1,
             depth: 0,
         })
     }
@@ -61,7 +64,17 @@ impl<'a> Parser<'a> {
     /// Moves to the next token and returns the one just passed.
     fn advance(&mut self) -> Result<Token<'a>, Error> {
         let next = self.lexer.next_token()?;
+        self.previous_line = self.token.pos.line;
         Ok(std::mem::replace(&mut self.token, next))
+    }
+
+    /// Rejects a next token that starts a new line. Inside parentheses the lexer
+    /// gives no `Newline`, so the line numbers have to be compared.
+    fn same_line(&self) -> Result<(), Error> {
+        if self.token.pos.line != self.previous_line {
+            return Err(self.unexpected());
+        }
+        Ok(())
     }
 
     /// The error for a next token that doesn't fit.
@@ -190,6 +203,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Expr::Not(pos, Box::new(self.binary(NOT)?))
             }
+            TokenKind::If => self.if_expr()?,
             TokenKind::LeftParen => {
                 self.advance()?;
                 let inner = self.expr()?;
@@ -209,6 +223,33 @@ impl<'a> Parser<'a> {
         };
         self.depth -= 1;
         Ok(expr)
+    }
+
+    /// A loop over `else if`, so that a long chain doesn't use up the stack.
+    fn if_expr(&mut self) -> Result<Expr, Error> {
+        let mut arms = Vec::new();
+        loop {
+            self.expect(TokenKind::If)?;
+            let pos = self.token.pos;
+            let condition = self.expr()?;
+            self.same_line()?;
+            let body = self.block()?;
+            arms.push(IfArm {
+                pos,
+                condition,
+                body,
+            });
+            let mut otherwise = Vec::new();
+            if self.token.kind == TokenKind::Else {
+                self.same_line()?;
+                self.advance()?;
+                if self.token.kind == TokenKind::If {
+                    continue;
+                }
+                otherwise = self.block()?;
+            }
+            return Ok(Expr::If { arms, otherwise });
+        }
     }
 
     fn literal(&mut self) -> Result<Value, Error> {
@@ -263,13 +304,19 @@ mod tests {
     }
 
     /// Each way of nesting one expression in another: (opening, closing).
-    const NESTING: [(&str, &str); 5] = [
+    const NESTING: [(&str, &str); 10] = [
         ("(", ")"),
         ("-", ""),
         ("not ", ""),
         ("print(", ")"),
         // The most stack per level: one operator of every precedence.
         ("true or true and 1 == 1 + 1 * (", ")"),
+        ("if true { ", " }"),
+        ("if ", " { }"),
+        ("if true { } else { ", " }"),
+        ("if true { } else if ", " { }"),
+        // The same with blocks, which are deeper than parentheses.
+        ("true or true and 1 == 1 + 1 * if true { ", " }"),
     ];
 
     fn nested(open: &str, close: &str, levels: usize) -> String {
@@ -318,5 +365,7 @@ mod tests {
         for piece in ["1 + ", "1 * 1 - ", "true and ", "1 == 1 or "] {
             assert_eq!(parse_line(format!("{}1", piece.repeat(100_000))), Ok(()));
         }
+        let arms = "if false { } else ".repeat(100_000);
+        assert_eq!(parse_line(format!("{arms}{{ }}")), Ok(()));
     }
 }

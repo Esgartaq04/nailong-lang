@@ -1,16 +1,12 @@
 //! Walks the syntax tree and runs it.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::io::Write;
 
 use crate::ast::{BinaryOp, Expr, Line, Program};
 use crate::error::{Error, Pos};
+use crate::scope::Variables;
 use crate::value::Value;
-
-/// The values of the variables that can be seen. A `let` that reuses a name
-/// replaces the entry: nothing can still see the old variable.
-type Variables = HashMap<String, Value>;
 
 /// Calls `main`.
 pub(crate) fn run(program: &Program) -> Result<(), Error> {
@@ -21,26 +17,34 @@ pub(crate) fn run(program: &Program) -> Result<(), Error> {
     if !main.params.is_empty() {
         return Err(Error::new(main.name_pos, "main takes no arguments"));
     }
-    let mut variables = Variables::new();
-    for line in &main.body {
-        match line {
-            Line::Let { name, value } => {
-                // Worked out first, so `let x = x + 1` reads the old `x`.
-                let value = eval(value, &variables)?;
-                // `_` is never bound, so reading it stays an undefined name.
-                if name != "_" {
-                    variables.insert(name.clone(), value);
-                }
-            }
-            Line::Expr(expr) => {
-                eval(expr, &variables)?;
-            }
-        }
-    }
+    block(&main.body, &mut Variables::default())?;
     Ok(())
 }
 
-fn eval(expr: &Expr, variables: &Variables) -> Result<Value, Error> {
+/// Runs the lines of a block in a scope of their own. Its value is that of the
+/// last line, or `nil` if there is none or it is a `let`.
+fn block(lines: &[Line], variables: &mut Variables) -> Result<Value, Error> {
+    variables.scoped(|variables| {
+        let mut last = Value::Nil;
+        for line in lines {
+            last = match line {
+                Line::Let { name, value } => {
+                    // Worked out first, so `let x = x + 1` reads the old `x`.
+                    let value = eval(value, variables)?;
+                    // `_` is never bound, so reading it stays an undefined name.
+                    if name != "_" {
+                        variables.bind(name, value);
+                    }
+                    Value::Nil
+                }
+                Line::Expr(expr) => eval(expr, variables)?,
+            };
+        }
+        Ok(last)
+    })
+}
+
+fn eval(expr: &Expr, variables: &mut Variables) -> Result<Value, Error> {
     match expr {
         Expr::Literal(value) => Ok(value.clone()),
         Expr::Name(name, pos) => variables
@@ -69,6 +73,16 @@ fn eval(expr: &Expr, variables: &Variables) -> Result<Value, Error> {
             Ok(value)
         }
         Expr::Call { name, pos, args } => call(name, *pos, args, variables),
+        Expr::If { arms, otherwise } => {
+            for arm in arms {
+                match eval(&arm.condition, variables)? {
+                    Value::Bool(true) => return block(&arm.body, variables),
+                    Value::Bool(false) => {}
+                    _ => return Err(Error::new(arm.pos, "type error: `if` needs true or false")),
+                }
+            }
+            block(otherwise, variables)
+        }
     }
 }
 
@@ -82,7 +96,7 @@ fn logic(
     pos: Pos,
     left: Value,
     right: &Expr,
-    variables: &Variables,
+    variables: &mut Variables,
 ) -> Result<Value, Error> {
     let boolean = |value| match value {
         Value::Bool(boolean) => Ok(boolean),
@@ -146,9 +160,9 @@ fn arithmetic(op: BinaryOp, pos: Pos, left: i64, right: i64) -> Result<Value, Er
 }
 
 /// Only the built-ins `print` and `str` can be called so far.
-fn call(name: &str, pos: Pos, args: &[Expr], variables: &Variables) -> Result<Value, Error> {
+fn call(name: &str, pos: Pos, args: &[Expr], variables: &mut Variables) -> Result<Value, Error> {
     // A variable hides a built-in of the same name, and none holds a function yet.
-    if variables.contains_key(name) {
+    if variables.get(name).is_some() {
         return Err(Error::new(pos, "not a function"));
     }
     if !matches!(name, "print" | "str") {

@@ -5,6 +5,7 @@ mod error;
 mod interp;
 mod lexer;
 mod parser;
+mod scope;
 mod value;
 
 pub use ast::Program;

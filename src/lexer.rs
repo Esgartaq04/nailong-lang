@@ -21,6 +21,8 @@ pub(crate) enum TokenKind {
     And,
     Or,
     Not,
+    If,
+    Else,
     /// A keyword whose feature isn't built yet. It still can't be used as a name.
     Reserved,
 
@@ -228,7 +230,9 @@ impl<'a> Lexer<'a> {
                         "or" => TokenKind::Or,
                         "not" => TokenKind::Not,
                         // `xiao` and `qi` are not here: each word alone is an ordinary name.
-                        "baobaolong" | "if" | "else" | "match" => TokenKind::Reserved,
+                        "if" => TokenKind::If,
+                        "else" => TokenKind::Else,
+                        "baobaolong" | "match" => TokenKind::Reserved,
                         _ => TokenKind::Name,
                     }
                 }
@@ -296,7 +300,6 @@ mod tests {
         }
     }
 
-    // No program can put a block inside parentheses until functions are values.
     #[test]
     fn newlines_count_in_braces_but_not_in_parentheses() {
         assert_eq!(newlines("(a\nb)"), 0);
