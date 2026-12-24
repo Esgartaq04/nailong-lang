@@ -50,4 +50,7 @@ nailong main() {
 
     print(10 % 3)   // expect: 1
     print(%{10 % 3 => 10 % 4})   // expect: %{1 => 2}
+
+    print(%{10 => 1, 9 => 2})   // expect: %{9 => 2, 10 => 1}
+    print(%{%{1 => 2} => "m", [2] => "l"})   // expect: %{[2] => "l", %{1 => 2} => "m"}
 }

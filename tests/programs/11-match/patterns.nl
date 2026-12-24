@@ -96,4 +96,9 @@ nailong main() {
         }
     }
     print(x)   // expect: outer
+
+    print(match 2 {
+        1 -> "one"
+        2 -> "two"
+    })   // expect: two
 }

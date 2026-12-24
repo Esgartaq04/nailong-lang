@@ -13,4 +13,5 @@ nailong main() {
     print(get(m, :a))   // expect: 2
     print(get(m, "a"))   // expect: 1
     print(put(%{"" => 1, -1 => 2}, :z, 3))   // expect: %{-1 => 2, :z => 3, "" => 1}
+    print(%{:b => 1, :a => 2, :B => 3})   // expect: %{:B => 3, :a => 2, :b => 1}
 }

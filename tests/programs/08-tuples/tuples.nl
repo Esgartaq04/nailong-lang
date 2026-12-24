@@ -23,6 +23,7 @@ nailong main() {
     print((1, 2) == (1, 2, 3))   // expect: false
     print((1, (2, "a")) == pair(1, pair(2, "a")))   // expect: true
     print((1, 2) == [1, 2])   // expect: false
+    print((1, pair) == (2, pair))   // expect: false
 
     print((5))   // expect: 5
     print((5) == 5)   // expect: true
