@@ -27,6 +27,10 @@ impl Variables {
     }
 
     pub fn bind(&mut self, name: &str, value: Value) {
+        // `_` is never bound, so reading it stays an undefined name.
+        if name == "_" {
+            return;
+        }
         let depth = self.depth;
         let old = self
             .visible
@@ -45,12 +49,18 @@ impl Variables {
         self.depth += 1;
         let result = body(self);
         self.depth -= 1;
+        self.restore(start);
+        result
+    }
+
+    /// Undoes what was bound after the first `start` notes. Not inside `scoped`,
+    /// which stays on the stack while a block runs and should be small.
+    fn restore(&mut self, start: usize) {
         for (name, old) in self.replaced.drain(start..).rev() {
             match old {
                 Some(variable) => self.visible.insert(name, variable),
                 None => self.visible.remove(&name),
             };
         }
-        result
     }
 }

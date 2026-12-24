@@ -1,6 +1,7 @@
 //! The syntax tree the parser builds and the interpreter walks.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::Pos;
 use crate::value::Value;
@@ -8,11 +9,14 @@ use crate::value::Value;
 /// A parsed source file.
 #[derive(Debug)]
 pub struct Program {
-    pub(crate) functions: HashMap<String, Function>,
+    /// Shared, because function values hold them too.
+    pub(crate) functions: HashMap<String, Arc<Function>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Function {
+    /// What the function prints as.
+    pub name: String,
     pub name_pos: Pos,
     pub params: Vec<String>,
     pub body: Vec<Line>,
@@ -38,10 +42,13 @@ pub(crate) enum Expr {
     /// A list instead of nested pairs, so a very long line doesn't make a very
     /// deep tree, which would overflow the stack when evaluated or dropped.
     Binary(Box<Expr>, Vec<(BinaryOp, Pos, Expr)>),
+    /// `f(a)(b)`: a callee and the argument lists applied to it, left to right.
+    /// A list, not calls nested in calls, for the same reason as `Binary`.
     Call {
-        name: String,
+        callee: Box<Expr>,
+        /// Where the callee starts.
         pos: Pos,
-        args: Vec<Expr>,
+        arg_lists: Vec<Vec<Expr>>,
     },
     /// `if` and its `else if`s. They are a list, not nested in one another, so
     /// a long chain doesn't make a deep tree.

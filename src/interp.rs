@@ -3,12 +3,30 @@
 use std::cmp::Ordering;
 use std::io::Write;
 
-use crate::ast::{BinaryOp, Expr, Line, Program};
+use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
 use crate::error::{Error, Pos};
 use crate::scope::Variables;
-use crate::value::Value;
+use crate::value::{Builtin, Value};
 
-/// Calls `main`.
+/// A call is refused once this much stack is in use. The stack is measured,
+/// because counting calls isn't enough: a call takes more the deeper in
+/// expressions it sits, and a debug build takes several times a release one.
+/// In a debug build a call takes about 4 KB, or 21 KB from inside two `if`s and
+/// some operators and arguments, so this is room for 18,000 of those.
+const STACK_LIMIT: usize = 384 * 1024 * 1024;
+/// What the last call allowed may still use. The parser limits how deep one
+/// function body nests, which keeps that to about 3 MB.
+const STACK_MARGIN: usize = 16 * 1024 * 1024;
+/// The stack `run` needs. Only the used part takes up memory.
+pub(crate) const STACK_SIZE: usize = STACK_LIMIT + STACK_MARGIN;
+
+/// Roughly where the stack has got to: the address of something on it.
+fn stack_address() -> usize {
+    let marker = 0u8;
+    std::ptr::from_ref(std::hint::black_box(&marker)).addr()
+}
+
+/// Calls `main`. The thread needs `STACK_SIZE` bytes of stack.
 pub(crate) fn run(program: &Program) -> Result<(), Error> {
     let main = program
         .functions
@@ -17,105 +35,227 @@ pub(crate) fn run(program: &Program) -> Result<(), Error> {
     if !main.params.is_empty() {
         return Err(Error::new(main.name_pos, "main takes no arguments"));
     }
-    block(&main.body, &mut Variables::default())?;
+    let interpreter = Interpreter {
+        program,
+        stack_start: stack_address(),
+    };
+    interpreter.call(main, Vec::new(), main.name_pos)?;
     Ok(())
 }
 
-/// Runs the lines of a block in a scope of their own. Its value is that of the
-/// last line, or `nil` if there is none or it is a `let`.
-fn block(lines: &[Line], variables: &mut Variables) -> Result<Value, Error> {
-    variables.scoped(|variables| {
-        let mut last = Value::Nil;
-        for line in lines {
-            last = match line {
-                Line::Let { name, value } => {
-                    // Worked out first, so `let x = x + 1` reads the old `x`.
-                    let value = eval(value, variables)?;
-                    // `_` is never bound, so reading it stays an undefined name.
-                    if name != "_" {
-                        variables.bind(name, value);
-                    }
-                    Value::Nil
-                }
-                Line::Expr(expr) => eval(expr, variables)?,
-            };
-        }
-        Ok(last)
-    })
+struct Interpreter<'a> {
+    program: &'a Program,
+    /// `stack_address` before anything ran.
+    stack_start: usize,
 }
 
-fn eval(expr: &Expr, variables: &mut Variables) -> Result<Value, Error> {
-    match expr {
-        Expr::Literal(value) => Ok(value.clone()),
-        Expr::Name(name, pos) => variables
-            .get(name)
-            .cloned()
-            .ok_or_else(|| undefined(name, *pos)),
-        Expr::Negate(pos, operand) => match eval(operand, variables)? {
+impl Interpreter<'_> {
+    /// Runs the lines of a block in a scope of their own. Its value is that of
+    /// the last line, or `nil` if there is none or it is a `let`.
+    fn block(&self, lines: &[Line], variables: &mut Variables) -> Result<Value, Error> {
+        variables.scoped(|variables| {
+            let mut last = Value::Nil;
+            for line in lines {
+                last = match line {
+                    Line::Let { name, value } => {
+                        // Worked out first, so `let x = x + 1` reads the old `x`.
+                        let value = self.eval(value, variables)?;
+                        variables.bind(name, value);
+                        Value::Nil
+                    }
+                    Line::Expr(expr) => self.eval(expr, variables)?,
+                };
+            }
+            Ok(last)
+        })
+    }
+
+    /// Each kind that evaluates further has a method of its own. A debug build
+    /// gives every `match` arm separate room on the stack, so with the work
+    /// written here, every level of recursion would pay for all of it.
+    fn eval(&self, expr: &Expr, variables: &mut Variables) -> Result<Value, Error> {
+        match expr {
+            Expr::Literal(value) => Ok(value.clone()),
+            Expr::Name(name, pos) => self.read(name, *pos, variables),
+            Expr::Negate(pos, operand) => self.negate(*pos, operand, variables),
+            Expr::Not(pos, operand) => self.not(*pos, operand, variables),
+            Expr::Binary(first, rest) => self.chain(first, rest, variables),
+            Expr::Call {
+                callee,
+                pos,
+                arg_lists,
+            } => self.calls(callee, *pos, arg_lists, variables),
+            Expr::If { arms, otherwise } => self.choose(arms, otherwise, variables),
+        }
+    }
+
+    fn negate(&self, pos: Pos, operand: &Expr, variables: &mut Variables) -> Result<Value, Error> {
+        match self.eval(operand, variables)? {
             Value::Int(number) => number
                 .checked_neg()
                 .map(Value::Int)
-                .ok_or_else(|| Error::new(*pos, "integer overflow")),
-            _ => Err(Error::new(*pos, "type error: `-` needs an integer")),
-        },
-        Expr::Not(pos, operand) => match eval(operand, variables)? {
-            Value::Bool(boolean) => Ok(Value::Bool(!boolean)),
-            _ => Err(Error::new(*pos, "type error: `not` needs true or false")),
-        },
-        Expr::Binary(first, rest) => {
-            let mut value = eval(first, variables)?;
-            for (op, pos, right) in rest {
-                value = match op {
-                    BinaryOp::And | BinaryOp::Or => logic(*op, *pos, value, right, variables)?,
-                    _ => binary(*op, *pos, value, eval(right, variables)?)?,
-                };
-            }
-            Ok(value)
+                .ok_or_else(|| Error::new(pos, "integer overflow")),
+            _ => Err(Error::new(pos, "type error: `-` needs an integer")),
         }
-        Expr::Call { name, pos, args } => call(name, *pos, args, variables),
-        Expr::If { arms, otherwise } => {
-            for arm in arms {
-                match eval(&arm.condition, variables)? {
-                    Value::Bool(true) => return block(&arm.body, variables),
-                    Value::Bool(false) => {}
-                    _ => return Err(Error::new(arm.pos, "type error: `if` needs true or false")),
+    }
+
+    fn not(&self, pos: Pos, operand: &Expr, variables: &mut Variables) -> Result<Value, Error> {
+        match self.eval(operand, variables)? {
+            Value::Bool(boolean) => Ok(Value::Bool(!boolean)),
+            _ => Err(Error::new(pos, "type error: `not` needs true or false")),
+        }
+    }
+
+    /// Operators of one precedence, left to right.
+    fn chain(
+        &self,
+        first: &Expr,
+        rest: &[(BinaryOp, Pos, Expr)],
+        variables: &mut Variables,
+    ) -> Result<Value, Error> {
+        let mut value = self.eval(first, variables)?;
+        for (op, pos, right) in rest {
+            value = match op {
+                BinaryOp::And | BinaryOp::Or => self.logic(*op, *pos, value, right, variables)?,
+                _ => binary(*op, *pos, value, self.eval(right, variables)?)?,
+            };
+        }
+        Ok(value)
+    }
+
+    /// `callee(..)(..)`. Each result is what the next argument list applies to.
+    fn calls(
+        &self,
+        callee: &Expr,
+        pos: Pos,
+        arg_lists: &[Vec<Expr>],
+        variables: &mut Variables,
+    ) -> Result<Value, Error> {
+        let mut value = self.eval(callee, variables)?;
+        for args in arg_lists {
+            value = self.apply(value, pos, args, variables)?;
+        }
+        Ok(value)
+    }
+
+    /// `if`: the block of the first arm whose condition holds.
+    fn choose(
+        &self,
+        arms: &[IfArm],
+        otherwise: &[Line],
+        variables: &mut Variables,
+    ) -> Result<Value, Error> {
+        for arm in arms {
+            match self.eval(&arm.condition, variables)? {
+                Value::Bool(true) => return self.block(&arm.body, variables),
+                Value::Bool(false) => {}
+                _ => {
+                    let message = "type error: `if` needs true or false";
+                    return Err(Error::new(arm.pos, message));
                 }
             }
-            block(otherwise, variables)
+        }
+        self.block(otherwise, variables)
+    }
+
+    /// What a name means: a local hides a top-level function, which hides a
+    /// built-in.
+    fn read(&self, name: &str, pos: Pos, variables: &Variables) -> Result<Value, Error> {
+        if let Some(value) = variables.get(name) {
+            return Ok(value.clone());
+        }
+        // `_` can't be read, even if a function has that name.
+        if let Some(function) = self.program.functions.get(name)
+            && name != "_"
+        {
+            return Ok(Value::Function(function.clone()));
+        }
+        Builtin::named(name)
+            .map(Value::Builtin)
+            .ok_or_else(|| Error::new(pos, format!("undefined name `{name}`")))
+    }
+
+    /// One call: `callee` with the arguments still to be worked out.
+    fn apply(
+        &self,
+        callee: Value,
+        pos: Pos,
+        args: &[Expr],
+        variables: &mut Variables,
+    ) -> Result<Value, Error> {
+        match callee {
+            Value::Function(function) => {
+                let values = self.values(args, variables)?;
+                self.call(&function, values, pos)
+            }
+            Value::Builtin(builtin) => {
+                let values = self.values(args, variables)?;
+                call_builtin(builtin, &values, pos)
+            }
+            // Fails before any argument runs.
+            _ => Err(Error::new(pos, "not a function")),
         }
     }
-}
 
-fn undefined(name: &str, pos: Pos) -> Error {
-    Error::new(pos, format!("undefined name `{name}`"))
-}
-
-/// `and` and `or`, which look at the right side only when they have to.
-fn logic(
-    op: BinaryOp,
-    pos: Pos,
-    left: Value,
-    right: &Expr,
-    variables: &mut Variables,
-) -> Result<Value, Error> {
-    let boolean = |value| match value {
-        Value::Bool(boolean) => Ok(boolean),
-        _ => Err(Error::new(pos, "type error: expected true or false")),
-    };
-    let left = boolean(left)?;
-    // `true or x` and `false and x` are settled by the left side alone.
-    if left == (op == BinaryOp::Or) {
-        return Ok(Value::Bool(left));
+    /// The arguments of a call, worked out left to right.
+    fn values(&self, args: &[Expr], variables: &mut Variables) -> Result<Vec<Value>, Error> {
+        // A loop, not `map` and `collect`, which in a debug build put several
+        // more stack frames under every nested call.
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.eval(arg, variables)?);
+        }
+        Ok(values)
     }
-    Ok(Value::Bool(boolean(eval(right, variables)?)?))
+
+    /// Runs a function's body. It sees its parameters, not the caller's variables.
+    fn call(&self, function: &Function, args: Vec<Value>, pos: Pos) -> Result<Value, Error> {
+        if args.len() != function.params.len() {
+            return Err(wrong_count(function.params.len(), args.len(), pos));
+        }
+        // Every recursion goes through here.
+        if self.stack_start.abs_diff(stack_address()) > STACK_LIMIT {
+            return Err(Error::new(pos, "too much recursion"));
+        }
+        let mut variables = Variables::default();
+        for (name, value) in function.params.iter().zip(args) {
+            variables.bind(name, value);
+        }
+        self.block(&function.body, &mut variables)
+    }
+
+    /// `and` and `or`, which look at the right side only when they have to.
+    fn logic(
+        &self,
+        op: BinaryOp,
+        pos: Pos,
+        left: Value,
+        right: &Expr,
+        variables: &mut Variables,
+    ) -> Result<Value, Error> {
+        let boolean = |value| match value {
+            Value::Bool(boolean) => Ok(boolean),
+            _ => Err(Error::new(pos, "type error: expected true or false")),
+        };
+        let left = boolean(left)?;
+        // `true or x` and `false and x` are settled by the left side alone.
+        if left == (op == BinaryOp::Or) {
+            return Ok(Value::Bool(left));
+        }
+        Ok(Value::Bool(boolean(self.eval(right, variables)?)?))
+    }
 }
 
 /// The operators that always need both sides.
 fn binary(op: BinaryOp, pos: Pos, left: Value, right: Value) -> Result<Value, Error> {
     use BinaryOp::*;
     match (op, left, right) {
-        (Equal, left, right) => Ok(Value::Bool(left == right)),
-        (NotEqual, left, right) => Ok(Value::Bool(left != right)),
+        (Equal | NotEqual, left, right) => {
+            let equal = left
+                .equals(&right)
+                .ok_or_else(|| Error::new(pos, "cannot compare functions"))?;
+            Ok(Value::Bool(equal == (op == Equal)))
+        }
         (Add, Value::Str(left), Value::Str(right)) => {
             Ok(Value::Str(format!("{left}{right}").into()))
         }
@@ -159,28 +299,68 @@ fn arithmetic(op: BinaryOp, pos: Pos, left: i64, right: i64) -> Result<Value, Er
         .ok_or_else(|| Error::new(pos, "integer overflow"))
 }
 
-/// Only the built-ins `print` and `str` can be called so far.
-fn call(name: &str, pos: Pos, args: &[Expr], variables: &mut Variables) -> Result<Value, Error> {
-    // A variable hides a built-in of the same name, and none holds a function yet.
-    if variables.get(name).is_some() {
-        return Err(Error::new(pos, "not a function"));
-    }
-    if !matches!(name, "print" | "str") {
-        return Err(undefined(name, pos));
-    }
-    let values = args
-        .iter()
-        .map(|arg| eval(arg, variables))
-        .collect::<Result<Vec<_>, _>>()?;
-    let [value] = values.as_slice() else {
-        let message = format!("expected 1 arguments, got {}", values.len());
-        return Err(Error::new(pos, message));
+fn wrong_count(expected: usize, got: usize, pos: Pos) -> Error {
+    Error::new(pos, format!("expected {expected} arguments, got {got}"))
+}
+
+fn call_builtin(builtin: Builtin, args: &[Value], pos: Pos) -> Result<Value, Error> {
+    // Both take one argument.
+    let [value] = args else {
+        return Err(wrong_count(1, args.len(), pos));
     };
-    if name == "str" {
-        return Ok(Value::Str(value.to_string().into()));
+    match builtin {
+        Builtin::Str => Ok(Value::Str(value.to_string().into())),
+        Builtin::Print => {
+            // Not `println!`, which panics if stdout is closed.
+            writeln!(std::io::stdout(), "{value}")
+                .map_err(|e| Error::new(pos, format!("cannot print: {e}")))?;
+            Ok(Value::Nil)
+        }
     }
-    // Not `println!`, which panics if stdout is closed.
-    writeln!(std::io::stdout(), "{value}")
-        .map_err(|e| Error::new(pos, format!("cannot print: {e}")))?;
-    Ok(Value::Nil)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Runs a program that prints nothing.
+    fn run(source: &str) -> Result<(), String> {
+        let program = crate::parse(source).map_err(|e| e.to_string())?;
+        crate::run(&program).map_err(|e| e.to_string())
+    }
+
+    /// A function `d(n)` that calls itself `depth` times, each call from inside
+    /// two `if`s, a `let`, operators and arguments.
+    fn nested_calls(depth: u32) -> String {
+        format!(
+            "nailong id(x) {{ x }}
+             nailong d(n) {{
+                 if n == 0 {{ 0 }} else {{
+                     if true {{ let a = 1 * (id(id(d(n - 1))) + 1)
+                                a }} else {{ 0 }}
+                 }}
+             }}
+             nailong main() {{ d({depth}) }}"
+        )
+    }
+
+    #[test]
+    fn ten_thousand_nested_calls_work() {
+        assert_eq!(run(&nested_calls(10_000)), Ok(()));
+    }
+
+    // A stack overflow here would abort the whole test run.
+    #[test]
+    fn endless_recursion_is_an_error() {
+        // The most stack between two calls: a body nested to the parser's limit,
+        // with an operator of every precedence at each level.
+        let open = "false or true and 1 == 1 + 1 * (".repeat(254);
+        let close = ")".repeat(254);
+        let deepest = format!(
+            "nailong f() {{ {open}f(){close} }}
+             nailong main() {{ f() }}"
+        );
+        for source in [nested_calls(u32::MAX), deepest] {
+            let error = run(&source).unwrap_err();
+            assert!(error.ends_with("too much recursion"), "{error}");
+        }
+    }
 }

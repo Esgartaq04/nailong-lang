@@ -16,8 +16,6 @@ pub use error::Error;
 /// The parser limits its nesting, but in a debug build even that limit needs
 /// more than the 2 MB an ordinary thread has.
 const PARSE_STACK: usize = 16 * 1024 * 1024;
-/// The interpreter recurses as deeply as the program it runs does.
-const RUN_STACK: usize = 256 * 1024 * 1024;
 
 /// Safe to call from a thread with a small stack.
 pub fn parse(source: &str) -> Result<Program, Error> {
@@ -26,7 +24,8 @@ pub fn parse(source: &str) -> Result<Program, Error> {
 
 /// Runs `main`.
 pub fn run(program: &Program) -> Result<(), Error> {
-    with_stack(RUN_STACK, || interp::run(program))
+    // The interpreter recurses as deeply as the program it runs does.
+    with_stack(interp::STACK_SIZE, || interp::run(program))
 }
 
 /// Does `work` on a new thread with `size` bytes of stack, and waits for it.

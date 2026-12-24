@@ -1,7 +1,8 @@
 //! Builds the syntax tree: recursive descent, with precedence climbing for
 //! the binary operators.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
 use crate::error::Error;
@@ -104,11 +105,12 @@ impl<'a> Parser<'a> {
                 return Err(Error::new(name.pos, message));
             }
             let function = Function {
+                name: name.text.to_string(),
                 name_pos: name.pos,
                 params: self.params()?,
                 body: self.block()?,
             };
-            functions.insert(name.text.to_string(), function);
+            functions.insert(name.text.to_string(), Arc::new(function));
             // The next definition has to start on a new line.
             if self.token.kind != TokenKind::Eof {
                 self.expect(TokenKind::Newline)?;
@@ -120,8 +122,15 @@ impl<'a> Parser<'a> {
     fn params(&mut self) -> Result<Vec<String>, Error> {
         self.expect(TokenKind::LeftParen)?;
         let mut params = Vec::new();
+        let mut seen = HashSet::new();
         while self.token.kind != TokenKind::RightParen {
-            params.push(self.expect(TokenKind::Name)?.text.to_string());
+            let param = self.expect(TokenKind::Name)?;
+            // `_` ignores an argument, so it may repeat.
+            if param.text != "_" && !seen.insert(param.text) {
+                let message = format!("`{}` is already defined", param.text);
+                return Err(Error::new(param.pos, message));
+            }
+            params.push(param.text.to_string());
             if self.token.kind != TokenKind::Comma {
                 break;
             }
@@ -193,7 +202,7 @@ impl<'a> Parser<'a> {
         }
         self.depth += 1;
         let pos = self.token.pos;
-        let expr = match self.token.kind {
+        let mut expr = match self.token.kind {
             TokenKind::Minus => {
                 self.advance()?;
                 Expr::Negate(pos, Box::new(self.operand(NEGATE)?))
@@ -210,17 +219,28 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RightParen)?;
                 inner
             }
-            TokenKind::Name => {
-                let name = self.advance()?.text.to_string();
-                if self.token.kind == TokenKind::LeftParen {
-                    let args = self.args()?;
-                    Expr::Call { name, pos, args }
-                } else {
-                    Expr::Name(name, pos)
-                }
+            TokenKind::Name => Expr::Name(self.advance()?.text.to_string(), pos),
+            // Named functions belong to the top level: the error is at the name.
+            TokenKind::Nailong => {
+                self.advance()?;
+                return Err(self.unexpected());
             }
             _ => Expr::Literal(self.literal()?),
         };
+        // Calls bind tightest. Where newlines count, the lexer puts a `Newline`
+        // before a `(` on the next line, so it isn't taken for a call.
+        let mut arg_lists = Vec::new();
+        while self.token.kind == TokenKind::LeftParen {
+            arg_lists.push(self.args()?);
+        }
+        if !arg_lists.is_empty() {
+            let callee = Box::new(expr);
+            expr = Expr::Call {
+                callee,
+                pos,
+                arg_lists,
+            };
+        }
         self.depth -= 1;
         Ok(expr)
     }
@@ -304,11 +324,14 @@ mod tests {
     }
 
     /// Each way of nesting one expression in another: (opening, closing).
-    const NESTING: [(&str, &str); 10] = [
+    const NESTING: [(&str, &str); 12] = [
         ("(", ")"),
         ("-", ""),
         ("not ", ""),
         ("print(", ")"),
+        // A parenthesised callee, and an argument of a later call in a chain.
+        ("(", ")()"),
+        ("f()(1, ", ")"),
         // The most stack per level: one operator of every precedence.
         ("true or true and 1 == 1 + 1 * (", ")"),
         ("if true { ", " }"),
@@ -365,6 +388,8 @@ mod tests {
         for piece in ["1 + ", "1 * 1 - ", "true and ", "1 == 1 or "] {
             assert_eq!(parse_line(format!("{}1", piece.repeat(100_000))), Ok(()));
         }
+        let calls = "()".repeat(100_000);
+        assert_eq!(parse_line(format!("f{calls}")), Ok(()));
         let arms = "if false { } else ".repeat(100_000);
         assert_eq!(parse_line(format!("{arms}{{ }}")), Ok(()));
     }
