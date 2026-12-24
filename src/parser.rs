@@ -314,6 +314,7 @@ impl<'a> Parser<'a> {
         let value = match &self.token.kind {
             TokenKind::Int(number) => Value::Int(*number),
             TokenKind::Str(text) => Value::Str(text.as_str().into()),
+            TokenKind::Atom => Value::Atom(self.token.text.trim_start_matches(':').into()),
             TokenKind::True => Value::Bool(true),
             TokenKind::False => Value::Bool(false),
             TokenKind::Nil => Value::Nil,

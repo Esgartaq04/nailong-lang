@@ -12,6 +12,8 @@ pub(crate) enum Value {
     Int(i64),
     // `Arc`, not `Rc`: stage 2 sends values between threads.
     Str(Arc<str>),
+    /// The name, without the `:`.
+    Atom(Arc<str>),
     Bool(bool),
     Nil,
     Tuple(Arc<Tuple>),
@@ -81,6 +83,7 @@ pub(crate) fn defer(value: Value, pending: &mut Vec<Value>) {
         Value::Closure(_) | Value::Tuple(_) | Value::List(_) | Value::Map(_) => pending.push(value),
         Value::Int(_)
         | Value::Str(_)
+        | Value::Atom(_)
         | Value::Bool(_)
         | Value::Nil
         | Value::Function(_)
@@ -114,6 +117,7 @@ pub(crate) fn free(mut pending: Vec<Value>) {
             }
             Value::Int(_)
             | Value::Str(_)
+            | Value::Atom(_)
             | Value::Bool(_)
             | Value::Nil
             | Value::Function(_)
@@ -197,7 +201,7 @@ impl Value {
                     ) => return None,
                     (Int(left), Int(right)) => left.cmp(right),
                     // By bytes.
-                    (Str(left), Str(right)) => left.cmp(right),
+                    (Str(left), Str(right)) | (Atom(left), Atom(right)) => left.cmp(right),
                     (Bool(left), Bool(right)) => left.cmp(right),
                     (Nil, Nil) => Ordering::Equal,
                     (Tuple(left), Tuple(right)) => {
@@ -219,8 +223,8 @@ impl Value {
                     // Values of different types. The left kinds are all named,
                     // so that a new one can't end up here unnoticed.
                     (
-                        Int(_) | Str(_) | Bool(_) | Nil | Tuple(_) | List(_) | Map(_) | Function(_)
-                        | Closure(_) | Builtin(_),
+                        Int(_) | Str(_) | Atom(_) | Bool(_) | Nil | Tuple(_) | List(_) | Map(_)
+                        | Function(_) | Closure(_) | Builtin(_),
                         _,
                     ) => left.rank().cmp(&right.rank()),
                 },
@@ -269,7 +273,7 @@ impl Value {
             Value::Nil => 0,
             Value::Bool(_) => 1,
             Value::Int(_) => 2,
-            // 3 is where atoms go.
+            Value::Atom(_) => 3,
             Value::Str(_) => 4,
             Value::Tuple(_) => 5,
             Value::List(_) => 6,
@@ -313,6 +317,7 @@ fn write_item(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
             Piece::Value(value) => match value {
                 Value::Int(number) => write!(f, "{number}")?,
                 Value::Str(text) => write_quoted(f, text)?,
+                Value::Atom(name) => write!(f, ":{name}")?,
                 Value::Bool(boolean) => write!(f, "{boolean}")?,
                 Value::Nil => f.write_str("nil")?,
                 Value::Tuple(tuple) => {

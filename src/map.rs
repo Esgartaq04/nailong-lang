@@ -49,7 +49,9 @@ impl Key {
 impl Ord for Key {
     fn cmp(&self, other: &Key) -> Ordering {
         // `None` is for two functions, which keys never hold.
-        self.0.compare(&other.0, false).unwrap_or(Ordering::Equal)
+        self.0
+            .compare(&other.0, /* keys_first */ false)
+            .unwrap_or(Ordering::Equal)
     }
 }
 
@@ -84,7 +86,7 @@ fn holds_function(value: &Value) -> bool {
             }
             // Its keys hold none, or they could not be keys.
             Value::Map(map) => pending.extend(map.entries.values()),
-            Value::Int(_) | Value::Str(_) | Value::Bool(_) | Value::Nil => {}
+            Value::Int(_) | Value::Str(_) | Value::Atom(_) | Value::Bool(_) | Value::Nil => {}
         }
     }
     false

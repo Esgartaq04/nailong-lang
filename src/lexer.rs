@@ -11,6 +11,8 @@ pub(crate) enum TokenKind {
     /// The contents, with escapes already replaced.
     Str(String),
     Name,
+    /// `:` and a word, both in the token's text.
+    Atom,
 
     // Keywords
     Nailong,
@@ -90,7 +92,16 @@ impl TokenKind {
         use TokenKind::*;
         matches!(
             self,
-            Int(_) | Str(_) | Name | True | False | Nil | RightParen | RightBrace | RightBracket
+            Int(_)
+                | Str(_)
+                | Name
+                | Atom
+                | True
+                | False
+                | Nil
+                | RightParen
+                | RightBrace
+                | RightBracket
         )
     }
 }
@@ -242,8 +253,13 @@ impl<'a> Lexer<'a> {
                         .map_err(|_| Error::new(pos, "integer too large"))?;
                     TokenKind::Int(number)
                 }
-                c if c.is_ascii_alphabetic() || c == '_' => {
-                    self.eat_while(|c| c.is_ascii_alphanumeric() || c == '_');
+                // Any word, keywords too. A `:` without one falls to the last arm.
+                ':' if self.peek().is_some_and(starts_word) => {
+                    self.eat_while(in_word);
+                    TokenKind::Atom
+                }
+                c if starts_word(c) => {
+                    self.eat_while(in_word);
                     match consumed(start, self.rest) {
                         "nailong" => TokenKind::Nailong,
                         "let" => TokenKind::Let,
@@ -301,6 +317,14 @@ impl<'a> Lexer<'a> {
             }
         }
     }
+}
+
+fn starts_word(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn in_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// The part of `start` that has been read, given that `rest` is what remains of it.
