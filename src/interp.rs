@@ -11,9 +11,10 @@ use crate::value::{Builtin, Closure, Value};
 
 /// A call is refused once this much stack is in use. The stack is measured,
 /// because counting calls isn't enough: a call takes more the deeper in
-/// expressions it sits, and a debug build takes several times a release one.
-/// In a debug build a call takes about 4 KB, or 21 KB from inside two `if`s and
-/// some operators and arguments, so this is room for 18,000 of those.
+/// expressions it sits, and a debug build takes about 2.5 times a release one.
+/// In a debug build a call takes about 6 KB from inside one `if`, or 17 KB from
+/// inside two `if`s and some operators and arguments, so this is room for
+/// 24,000 of those.
 const STACK_LIMIT: usize = 384 * 1024 * 1024;
 /// What the last call allowed may still use. The parser limits how deep one
 /// function body nests, which keeps that to about 3 MB.
@@ -393,8 +394,7 @@ mod tests {
             "nailong f() {{ {open}f(){close} }}
              nailong main() {{ f() }}"
         );
-        // Every level wraps one more closure, so a long chain is freed where
-        // the stack is at its fullest.
+        // Recursion that also builds a closure at every level.
         let wrapping = "nailong f(c) { f(nailong() { c }) }
                         nailong main() { f(nil) }";
         for source in [nested_calls(u32::MAX), deepest, blocks, wrapping.into()] {
