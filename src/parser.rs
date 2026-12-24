@@ -191,8 +191,19 @@ impl<'a> Parser<'a> {
         Ok(Line::Let { name, value })
     }
 
+    /// A whole expression. `<-` is looser than every other operator.
     fn expr(&mut self) -> Result<Expr, Error> {
-        self.binary(OR)
+        let left = self.binary(OR)?;
+        if self.token.kind != TokenKind::Send {
+            return Ok(left);
+        }
+        let pos = self.token.pos;
+        // A loop, so a long chain doesn't nest.
+        while self.token.kind == TokenKind::Send {
+            self.advance()?;
+            self.binary(OR)?;
+        }
+        Ok(Expr::Dragon(pos))
     }
 
     /// An expression using only operators of level `min` or tighter.
@@ -231,6 +242,14 @@ impl<'a> Parser<'a> {
         // Every way of nesting one expression in another passes through here.
         self.enter()?;
         let pos = self.token.pos;
+        let spawned = self.token.kind == TokenKind::Baobaolong;
+        if spawned {
+            self.advance()?;
+            // A call has to come next, not an operator in front of one.
+            if matches!(self.token.kind, TokenKind::Minus | TokenKind::Not) {
+                return Err(self.unexpected());
+            }
+        }
         let mut expr = match self.token.kind {
             TokenKind::Minus => {
                 self.advance()?;
@@ -243,6 +262,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::If => self.if_expr()?,
             TokenKind::Match => self.match_expr()?,
+            TokenKind::XiaoQi => self.receive()?,
             TokenKind::LeftParen => {
                 self.advance()?;
                 let items = self.items(TokenKind::RightParen, Self::expr)?;
@@ -278,13 +298,21 @@ impl<'a> Parser<'a> {
         while self.token.kind == TokenKind::LeftParen {
             arg_lists.push(self.args()?);
         }
-        if !arg_lists.is_empty() {
+        let called = !arg_lists.is_empty();
+        if called {
             let callee = Box::new(expr);
             expr = Expr::Call {
                 callee,
                 pos,
                 arg_lists,
             };
+        }
+        if spawned {
+            // Not `(f())`: the call has to follow `baobaolong` directly.
+            if !called {
+                return Err(self.unexpected());
+            }
+            expr = Expr::Dragon(pos);
         }
         self.depth -= 1;
         Ok(expr)
@@ -323,6 +351,14 @@ impl<'a> Parser<'a> {
         self.same_line()?;
         let arms = self.arms()?;
         Ok(Expr::Match { pos, value, arms })
+    }
+
+    /// `xiao qi { arms }`
+    fn receive(&mut self) -> Result<Expr, Error> {
+        let pos = self.expect(TokenKind::XiaoQi)?.pos;
+        self.same_line()?;
+        self.arms()?;
+        Ok(Expr::Dragon(pos))
     }
 
     /// `{ arms }`, one to a line.
@@ -502,7 +538,7 @@ mod tests {
     }
 
     /// Each way of nesting one expression in another: (opening, closing).
-    const NESTING: [(&str, &str); 32] = [
+    const NESTING: [(&str, &str); 41] = [
         ("(", ")"),
         ("-", ""),
         ("not ", ""),
@@ -544,6 +580,18 @@ mod tests {
         ("match 1 { _ -> { ", " } }"),
         ("true or true and 1 == 1 + 1 * match ", " { }"),
         ("true or true and 1 == 1 + 1 * match 1 { _ -> { ", " } }"),
+        // `baobaolong`: the callee, an argument, and the most stack per level.
+        ("baobaolong (", ")()"),
+        ("baobaolong f(", ")"),
+        ("true or true and 1 == 1 + 1 * baobaolong f(", ")"),
+        // Both sides of `<-`, and the most stack per level.
+        ("(", " <- 1)"),
+        ("(1 <- ", ")"),
+        ("true or true and 1 == 1 + 1 * (1 <- ", ")"),
+        // `xiao qi`: an arm's expression and block, and the most stack per level.
+        ("xiao qi { _ -> ", " }"),
+        ("xiao qi { _ -> { ", " } }"),
+        ("true or true and 1 == 1 + 1 * xiao qi { _ -> { ", " } }"),
     ];
 
     /// Each way of nesting one pattern in another.
@@ -594,7 +642,7 @@ mod tests {
     #[test]
     fn keywords_are_not_names() {
         let keywords = "nailong baobaolong let if else match true false nil and or not";
-        for keyword in keywords.split(' ') {
+        for keyword in keywords.split(' ').chain(["xiao qi"]) {
             let error = parse_line(format!("let {keyword} = 1")).unwrap_err();
             assert_eq!(error, format!("2:5: unexpected `{keyword}`"));
         }
@@ -612,7 +660,7 @@ mod tests {
 
     #[test]
     fn long_flat_chains_have_no_limit() {
-        for piece in ["1 + ", "1 * 1 - ", "true and ", "1 == 1 or "] {
+        for piece in ["1 + ", "1 * 1 - ", "true and ", "1 == 1 or ", "1 <- "] {
             assert_eq!(parse_line(format!("{}1", piece.repeat(100_000))), Ok(()));
         }
         let items = "1, ".repeat(100_000);
@@ -632,6 +680,19 @@ mod tests {
         assert_eq!(parse_line(format!("nailong() {{\n{body}}}")), Ok(()));
     }
 
+    /// What the closure that is all of `main` keeps, sorted.
+    fn captures(source: &str) -> Vec<String> {
+        let program = crate::parse(source).expect("source parses");
+        let Some([Line::Expr(Expr::Closure(closure))]) =
+            program.functions.get("main").map(|main| &main.body[..])
+        else {
+            panic!("main is one closure");
+        };
+        let mut captures: Vec<String> = closure.captures.iter().map(|n| n.to_string()).collect();
+        captures.sort();
+        captures
+    }
+
     // What a closure keeps alive can't be seen from a `.nl` program.
     #[test]
     fn closures_capture_only_what_they_can_use() {
@@ -646,19 +707,25 @@ mod tests {
                 match e {
                     (f, g) -> nailong() { f + g }
                     h -> f
+                    k -> k
                 }
                 g
             }
         }";
-        let program = crate::parse(source).expect("source parses");
-        let Some([Line::Expr(Expr::Closure(closure))]) =
-            program.functions.get("main").map(|main| &main.body[..])
-        else {
-            panic!("main is one closure");
-        };
-        let mut captures: Vec<&str> = closure.captures.iter().map(|name| &**name).collect();
-        captures.sort();
         // `f` and `g` are the pattern's inside its arm only.
-        assert_eq!(captures, ["a", "c", "d", "e", "f", "g"]);
+        assert_eq!(captures(source), ["a", "c", "d", "e", "f", "g"]);
+    }
+
+    // The tree drops what is inside dragon syntax, but its names still count.
+    #[test]
+    fn names_in_dragon_syntax_are_captured() {
+        let source = "nailong main() {
+            nailong() {
+                baobaolong a(b)
+                c <- d
+                xiao qi { (e, _) -> e + f }
+            }
+        }";
+        assert_eq!(captures(source), ["a", "b", "c", "d", "f"]);
     }
 }

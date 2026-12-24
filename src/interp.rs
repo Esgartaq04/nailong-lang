@@ -16,7 +16,7 @@ use crate::value::{Builtin, Closure, Tuple, Value};
 /// expressions it sits, and a debug build takes about 2.5 times a release one.
 /// In a debug build a call takes about 6 KB from inside one `if`, or 17 KB from
 /// inside two `if`s and some operators and arguments, so this is room for
-/// about 23,700 of those.
+/// about 22,700 of those.
 const STACK_LIMIT: usize = 384 * 1024 * 1024;
 /// What the last call allowed may still use. The parser limits how deep one
 /// function body nests, which keeps that to about 3 MB.
@@ -95,6 +95,7 @@ impl Interpreter<'_> {
             } => self.calls(callee, *pos, arg_lists, variables),
             Expr::If { arms, otherwise } => self.choose(arms, otherwise, variables),
             Expr::Match { pos, value, arms } => self.matching(*pos, value, arms, variables),
+            Expr::Dragon(pos) => Err(dragons(*pos)),
         }
     }
 
@@ -443,6 +444,11 @@ fn arithmetic(op: BinaryOp, pos: Pos, left: i64, right: i64) -> Result<Value, Er
         .ok_or_else(|| Error::new(pos, "integer overflow"))
 }
 
+/// What running any dragon syntax gives.
+fn dragons(pos: Pos) -> Error {
+    Error::new(pos, "dragons arrive in stage 2")
+}
+
 fn wrong_count(expected: usize, got: usize, pos: Pos) -> Error {
     Error::new(pos, format!("expected {expected} arguments, got {got}"))
 }
@@ -481,6 +487,10 @@ fn call_builtin(builtin: Builtin, args: &[Value], pos: Pos) -> Result<Value, Err
             };
             let key = map_key(key.clone(), pos)?;
             Ok(map.entries.get(&key).cloned().unwrap_or(Value::Nil))
+        }
+        Builtin::Myself => {
+            let [] = exactly(args, pos)?;
+            Err(dragons(pos))
         }
         Builtin::Put => {
             let [map, key, value] = exactly(args, pos)?;

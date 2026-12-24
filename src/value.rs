@@ -134,6 +134,8 @@ pub(crate) enum Builtin {
     Len,
     Get,
     Put,
+    /// `self`, which can't be a variant's name in Rust.
+    Myself,
 }
 
 impl Builtin {
@@ -144,6 +146,7 @@ impl Builtin {
             "len" => Some(Builtin::Len),
             "get" => Some(Builtin::Get),
             "put" => Some(Builtin::Put),
+            "self" => Some(Builtin::Myself),
             _ => None,
         }
     }
@@ -155,6 +158,7 @@ impl Builtin {
             Builtin::Len => "len",
             Builtin::Get => "get",
             Builtin::Put => "put",
+            Builtin::Myself => "self",
         }
     }
 }

@@ -79,6 +79,9 @@ pub(crate) enum Expr {
         value: Box<Expr>,
         arms: Vec<Arm>,
     },
+    /// `baobaolong`, `<-` or `xiao qi`, and where that word or operator is.
+    /// Its parts are parsed and then dropped, as stage 1 never runs them.
+    Dragon(Pos),
 }
 
 /// `pattern -> body`. A bare expression is a body of one line.

@@ -26,8 +26,9 @@ pub(crate) enum TokenKind {
     If,
     Else,
     Match,
-    /// A keyword whose feature isn't built yet. It still can't be used as a name.
-    Reserved,
+    Baobaolong,
+    /// `xiao qi`, one keyword made of two words.
+    XiaoQi,
 
     // Punctuation and operators
     LeftParen,
@@ -49,6 +50,8 @@ pub(crate) enum TokenKind {
     FatArrow,
     /// `->`
     Arrow,
+    /// `<-`
+    Send,
     Equals,
     EqualEqual,
     BangEqual,
@@ -82,6 +85,7 @@ impl TokenKind {
                 | Equals
                 | FatArrow
                 | Arrow
+                | Send
                 | EqualEqual
                 | BangEqual
                 | Less
@@ -178,6 +182,22 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Reads the rest of `xiao qi`, only if spaces or tabs and the word `qi`
+    /// come next.
+    fn eat_qi(&mut self) -> bool {
+        let spaced = self.rest.trim_start_matches([' ', '\t']);
+        let Some(after) = spaced.strip_prefix("qi") else {
+            return false;
+        };
+        if after.starts_with(in_word) {
+            return false;
+        }
+        while self.rest.len() > after.len() {
+            self.bump();
+        }
+        true
+    }
+
     pub fn next_token(&mut self) -> Result<Token<'a>, Error> {
         // Each turn of the loop reads one token or skips one thing.
         loop {
@@ -246,6 +266,8 @@ impl<'a> Lexer<'a> {
                 '=' => TokenKind::Equals,
                 '!' if self.eat('=') => TokenKind::BangEqual,
                 '<' if self.eat('=') => TokenKind::LessEqual,
+                // Always one token: `x < -1` needs its space to compare.
+                '<' if self.eat('-') => TokenKind::Send,
                 '<' => TokenKind::Less,
                 '>' if self.eat('=') => TokenKind::GreaterEqual,
                 '>' => TokenKind::Greater,
@@ -274,11 +296,12 @@ impl<'a> Lexer<'a> {
                         "and" => TokenKind::And,
                         "or" => TokenKind::Or,
                         "not" => TokenKind::Not,
-                        // `xiao` and `qi` are not here: each word alone is an ordinary name.
                         "if" => TokenKind::If,
                         "else" => TokenKind::Else,
                         "match" => TokenKind::Match,
-                        "baobaolong" => TokenKind::Reserved,
+                        "baobaolong" => TokenKind::Baobaolong,
+                        // Each word on its own is an ordinary name.
+                        "xiao" if self.eat_qi() => TokenKind::XiaoQi,
                         _ => TokenKind::Name,
                     }
                 }
@@ -365,6 +388,7 @@ mod tests {
         assert_eq!(newlines("%{\na\n=>\nb\n}"), 0);
         assert_eq!(newlines("a =>\nb"), 0);
         assert_eq!(newlines("a ->\nb"), 0);
+        assert_eq!(newlines("a <-\nb"), 0);
         assert_eq!(newlines("{%{a => {b\nc}\n}}"), 1);
         // The map's `}` closes only the map.
         assert_eq!(newlines("{%{}\nb}"), 1);
