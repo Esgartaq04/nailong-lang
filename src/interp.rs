@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::io::Write;
 use std::sync::Arc;
 
-use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
+use crate::ast::{Arm, BinaryOp, Expr, Function, IfArm, Line, Pattern, Program};
 use crate::error::{Error, Pos};
 use crate::list::List;
 use crate::map::{Key, Map};
@@ -94,6 +94,7 @@ impl Interpreter<'_> {
                 arg_lists,
             } => self.calls(callee, *pos, arg_lists, variables),
             Expr::If { arms, otherwise } => self.choose(arms, otherwise, variables),
+            Expr::Match { pos, value, arms } => self.matching(*pos, value, arms, variables),
         }
     }
 
@@ -203,6 +204,30 @@ impl Interpreter<'_> {
             }
         }
         self.block(otherwise, variables)
+    }
+
+    /// `match`: the body of the first arm whose pattern fits the value.
+    fn matching(
+        &self,
+        pos: Pos,
+        value: &Expr,
+        arms: &[Arm],
+        variables: &mut Variables,
+    ) -> Result<Value, Error> {
+        let value = self.eval(value, variables)?;
+        for arm in arms {
+            // Gathered first, so an arm that fails partway binds nothing.
+            let mut bound = Vec::new();
+            if fits(&arm.pattern, &value, &mut bound) {
+                return variables.scoped(|variables| {
+                    for (name, value) in bound {
+                        variables.bind(name, value);
+                    }
+                    self.block(&arm.body, variables)
+                });
+            }
+        }
+        Err(Error::new(pos, "no match"))
     }
 
     /// What a name means: a local hides a top-level function, which hides a
@@ -318,6 +343,51 @@ fn close(function: &Arc<Function>, variables: &Variables) -> Value {
         function: function.clone(),
         captured,
     }))
+}
+
+/// Whether `value` fits `pattern`, adding what the pattern's names stand for to
+/// `bound`. It recurses over the pattern, which the parser keeps shallow, and
+/// never over the value.
+fn fits<'a>(pattern: &'a Pattern, value: &Value, bound: &mut Vec<(&'a str, Value)>) -> bool {
+    match pattern {
+        Pattern::Wildcard => true,
+        Pattern::Name(name) => {
+            bound.push((name, value.clone()));
+            true
+        }
+        // A literal is no function, so `None` can't happen.
+        Pattern::Literal(literal) => literal.equals(value) == Some(true),
+        Pattern::Tuple(patterns) => {
+            let Value::Tuple(tuple) = value else {
+                return false;
+            };
+            tuple.items.len() == patterns.len()
+                && patterns
+                    .iter()
+                    .zip(&tuple.items)
+                    .all(|(pattern, item)| fits(pattern, item, bound))
+        }
+        Pattern::List { items, rest } => {
+            let Value::List(list) = value else {
+                return false;
+            };
+            let mut list = list;
+            for item in items {
+                let Some((head, tail)) = list.split() else {
+                    return false;
+                };
+                if !fits(item, head, bound) {
+                    return false;
+                }
+                list = tail;
+            }
+            match rest {
+                // The clone shares the links, so nothing is copied.
+                Some(rest) => fits(rest, &Value::List(list.clone()), bound),
+                None => list.len() == 0,
+            }
+        }
+    }
 }
 
 /// The operators that always need both sides.
@@ -464,6 +534,24 @@ mod tests {
     }
 
     #[test]
+    fn ten_thousand_nested_calls_from_a_match_arm_work() {
+        let source = "nailong range(n) {
+                          match n { 0 -> []
+                                    _ -> [1 | range(n - 1)] }
+                      }
+                      nailong sum(list) {
+                          match list {
+                              [] -> 0
+                              [h | t] -> h + sum(t)
+                          }
+                      }
+                      nailong main() {
+                          if sum(range(10000)) != 10000 { missing() }
+                      }";
+        assert_eq!(run(source), Ok(()));
+    }
+
+    #[test]
     fn a_list_of_ten_thousand_items_can_be_built_by_recursion() {
         let source = "nailong range(n) {
                           if n == 0 { [] } else { [n | range(n - 1)] }
@@ -526,6 +614,19 @@ mod tests {
             "nailong f() {{ {open}f(){close} }}
              nailong main() {{ f() }}"
         );
+        // And with a `match` around every level, in an arm and as the value.
+        let open = "match 1 { x -> false or true and 1 == 1 + 1 * ".repeat(254);
+        let close = " }".repeat(254);
+        let arms = format!(
+            "nailong f() {{ {open}f(){close} }}
+             nailong main() {{ f() }}"
+        );
+        let open = "match false or true and 1 == 1 + 1 * ".repeat(254);
+        let close = " { _ -> 1 }".repeat(254);
+        let matched = format!(
+            "nailong f() {{ {open}f(){close} }}
+             nailong main() {{ f() }}"
+        );
         // Recursion that also builds a closure at every level.
         let wrapping = "nailong f(c) { f(nailong() { c }) }
                         nailong main() { f(nil) }";
@@ -537,6 +638,8 @@ mod tests {
             tuples,
             values,
             keys,
+            arms,
+            matched,
             wrapping.into(),
         ];
         for source in sources {

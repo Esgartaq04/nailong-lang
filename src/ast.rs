@@ -73,6 +73,35 @@ pub(crate) enum Expr {
         /// The `else` block. Empty without one, which gives the same `nil`.
         otherwise: Vec<Line>,
     },
+    /// `match value { arms }`, and where the word `match` is.
+    Match {
+        pos: Pos,
+        value: Box<Expr>,
+        arms: Vec<Arm>,
+    },
+}
+
+/// `pattern -> body`. A bare expression is a body of one line.
+#[derive(Debug)]
+pub(crate) struct Arm {
+    pub pattern: Pattern,
+    pub body: Vec<Line>,
+}
+
+#[derive(Debug)]
+pub(crate) enum Pattern {
+    /// `_`
+    Wildcard,
+    Name(String),
+    /// Matches what is `==` to it.
+    Literal(Value),
+    /// Two items or more.
+    Tuple(Vec<Pattern>),
+    /// `[a, b | rest]`.
+    List {
+        items: Vec<Pattern>,
+        rest: Option<Box<Pattern>>,
+    },
 }
 
 /// One condition and the block it guards.

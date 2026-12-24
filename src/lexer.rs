@@ -25,6 +25,7 @@ pub(crate) enum TokenKind {
     Not,
     If,
     Else,
+    Match,
     /// A keyword whose feature isn't built yet. It still can't be used as a name.
     Reserved,
 
@@ -46,6 +47,8 @@ pub(crate) enum TokenKind {
     PercentBrace,
     /// `=>`
     FatArrow,
+    /// `->`
+    Arrow,
     Equals,
     EqualEqual,
     BangEqual,
@@ -78,6 +81,7 @@ impl TokenKind {
                 | Percent
                 | Equals
                 | FatArrow
+                | Arrow
                 | EqualEqual
                 | BangEqual
                 | Less
@@ -228,6 +232,7 @@ impl<'a> Lexer<'a> {
                 '|' => TokenKind::Bar,
                 ',' => TokenKind::Comma,
                 '+' => TokenKind::Plus,
+                '-' if self.eat('>') => TokenKind::Arrow,
                 '-' => TokenKind::Minus,
                 '*' => TokenKind::Star,
                 '/' => TokenKind::Slash,
@@ -272,7 +277,8 @@ impl<'a> Lexer<'a> {
                         // `xiao` and `qi` are not here: each word alone is an ordinary name.
                         "if" => TokenKind::If,
                         "else" => TokenKind::Else,
-                        "baobaolong" | "match" => TokenKind::Reserved,
+                        "match" => TokenKind::Match,
+                        "baobaolong" => TokenKind::Reserved,
                         _ => TokenKind::Name,
                     }
                 }
@@ -358,6 +364,7 @@ mod tests {
         assert_eq!(newlines("({(a\nb)\n})"), 1);
         assert_eq!(newlines("%{\na\n=>\nb\n}"), 0);
         assert_eq!(newlines("a =>\nb"), 0);
+        assert_eq!(newlines("a ->\nb"), 0);
         assert_eq!(newlines("{%{a => {b\nc}\n}}"), 1);
         // The map's `}` closes only the map.
         assert_eq!(newlines("{%{}\nb}"), 1);

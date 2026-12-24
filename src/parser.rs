@@ -1,10 +1,10 @@
 //! Builds the syntax tree: recursive descent, with precedence climbing for
 //! the binary operators.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
+use crate::ast::{Arm, BinaryOp, Expr, Function, IfArm, Line, Pattern, Program};
 use crate::captures::Names;
 use crate::error::{Error, Pos};
 use crate::lexer::{Lexer, Token, TokenKind};
@@ -217,13 +217,19 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    /// What can stand on either side of a binary operator.
-    fn operand(&mut self, min: u8) -> Result<Expr, Error> {
-        // Every way of nesting one expression in another passes through here.
+    /// Counts one more level of nesting, which the caller takes off again.
+    fn enter(&mut self) -> Result<(), Error> {
         if self.depth == MAX_DEPTH {
             return Err(Error::new(self.token.pos, "nested too deeply"));
         }
         self.depth += 1;
+        Ok(())
+    }
+
+    /// What can stand on either side of a binary operator.
+    fn operand(&mut self, min: u8) -> Result<Expr, Error> {
+        // Every way of nesting one expression in another passes through here.
+        self.enter()?;
         let pos = self.token.pos;
         let mut expr = match self.token.kind {
             TokenKind::Minus => {
@@ -236,6 +242,7 @@ impl<'a> Parser<'a> {
                 Expr::Not(pos, Box::new(self.binary(NOT)?))
             }
             TokenKind::If => self.if_expr()?,
+            TokenKind::Match => self.match_expr()?,
             TokenKind::LeftParen => {
                 self.advance()?;
                 let items = self.items(TokenKind::RightParen, Self::expr)?;
@@ -310,6 +317,97 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn match_expr(&mut self) -> Result<Expr, Error> {
+        let pos = self.expect(TokenKind::Match)?.pos;
+        let value = Box::new(self.expr()?);
+        self.same_line()?;
+        let arms = self.arms()?;
+        Ok(Expr::Match { pos, value, arms })
+    }
+
+    /// `{ arms }`, one to a line.
+    fn arms(&mut self) -> Result<Vec<Arm>, Error> {
+        self.expect(TokenKind::LeftBrace)?;
+        let mut arms = Vec::new();
+        while self.token.kind != TokenKind::RightBrace {
+            arms.push(self.arm()?);
+            if self.token.kind != TokenKind::RightBrace {
+                self.expect(TokenKind::Newline)?;
+            }
+        }
+        self.advance()?;
+        Ok(arms)
+    }
+
+    fn arm(&mut self) -> Result<Arm, Error> {
+        // What the pattern binds can be seen in this arm only.
+        let start = self.names.block_start();
+        let pattern = self.pattern(&mut HashSet::new())?;
+        self.expect(TokenKind::Arrow)?;
+        let body = if self.token.kind == TokenKind::LeftBrace {
+            self.block()?
+        } else {
+            vec![Line::Expr(self.expr()?)]
+        };
+        self.names.block_end(start);
+        Ok(Arm { pattern, body })
+    }
+
+    /// `seen` holds the names this arm's pattern has used so far.
+    fn pattern(&mut self, seen: &mut HashSet<&'a str>) -> Result<Pattern, Error> {
+        self.enter()?;
+        let pattern = match self.token.kind {
+            TokenKind::Name => {
+                let name = self.advance()?;
+                if name.text == "_" {
+                    Pattern::Wildcard
+                } else if seen.insert(name.text) {
+                    self.names.bind(name.text);
+                    Pattern::Name(name.text.to_string())
+                } else {
+                    let message = format!("`{}` is already defined", name.text);
+                    return Err(Error::new(name.pos, message));
+                }
+            }
+            // The only operator a pattern has.
+            TokenKind::Minus => {
+                self.advance()?;
+                let TokenKind::Int(number) = self.token.kind else {
+                    return Err(self.unexpected());
+                };
+                self.advance()?;
+                // Can't overflow: the lexer gives no negative number.
+                Pattern::Literal(Value::Int(-number))
+            }
+            TokenKind::LeftParen => {
+                self.advance()?;
+                let items = self.items(TokenKind::RightParen, |p| p.pattern(seen))?;
+                if items.is_empty() {
+                    return Err(self.unexpected());
+                }
+                self.expect(TokenKind::RightParen)?;
+                match <[Pattern; 1]>::try_from(items) {
+                    Ok([only]) => only,
+                    Err(items) => Pattern::Tuple(items),
+                }
+            }
+            TokenKind::LeftBracket => {
+                self.advance()?;
+                let items = self.items(TokenKind::RightBracket, |p| p.pattern(seen))?;
+                let mut rest = None;
+                if self.token.kind == TokenKind::Bar {
+                    self.advance()?;
+                    rest = Some(Box::new(self.pattern(seen)?));
+                }
+                self.expect(TokenKind::RightBracket)?;
+                Pattern::List { items, rest }
+            }
+            _ => Pattern::Literal(self.literal()?),
+        };
+        self.depth -= 1;
+        Ok(pattern)
+    }
+
     fn literal(&mut self) -> Result<Value, Error> {
         let value = match &self.token.kind {
             TokenKind::Int(number) => Value::Int(*number),
@@ -366,7 +464,7 @@ impl<'a> Parser<'a> {
     fn items<T>(
         &mut self,
         close: TokenKind,
-        item: fn(&mut Self) -> Result<T, Error>,
+        mut item: impl FnMut(&mut Self) -> Result<T, Error>,
     ) -> Result<Vec<T>, Error> {
         let mut items = Vec::new();
         while self.token.kind != close {
@@ -404,7 +502,7 @@ mod tests {
     }
 
     /// Each way of nesting one expression in another: (opening, closing).
-    const NESTING: [(&str, &str); 27] = [
+    const NESTING: [(&str, &str); 32] = [
         ("(", ")"),
         ("-", ""),
         ("not ", ""),
@@ -439,6 +537,23 @@ mod tests {
         ("%{1 => 2, ", " => 1}"),
         ("true or true and 1 == 1 + 1 * %{", " => 1}"),
         ("true or true and 1 == 1 + 1 * %{1 => ", "}"),
+        // `match`: the value, an arm's expression and block, and the most stack
+        // per level.
+        ("match ", " { }"),
+        ("match 1 { _ -> ", " }"),
+        ("match 1 { _ -> { ", " } }"),
+        ("true or true and 1 == 1 + 1 * match ", " { }"),
+        ("true or true and 1 == 1 + 1 * match 1 { _ -> { ", " } }"),
+    ];
+
+    /// Each way of nesting one pattern in another.
+    const PATTERN_NESTING: [(&str, &str); 6] = [
+        ("(", ")"),
+        ("(", ", 1)"),
+        ("(1, ", ")"),
+        ("[", "]"),
+        ("[1, ", "]"),
+        ("[1 | ", "]"),
     ];
 
     fn nested(open: &str, close: &str, levels: usize) -> String {
@@ -458,6 +573,19 @@ mod tests {
         for (open, close) in NESTING {
             for levels in [MAX_DEPTH, 100_000] {
                 let error = parse_line(nested(open, close, levels)).unwrap_err();
+                assert!(error.ends_with("nested too deeply"), "{error}");
+            }
+        }
+    }
+
+    // The `match` itself is one level, and the innermost `1` another.
+    #[test]
+    fn patterns_count_against_the_nesting_limit() {
+        for (open, close) in PATTERN_NESTING {
+            let arm = |levels| format!("match 1 {{ {} -> 1 }}", nested(open, close, levels));
+            assert_eq!(parse_line(arm(MAX_DEPTH - 2)), Ok(()));
+            for levels in [MAX_DEPTH - 1, 100_000] {
+                let error = parse_line(arm(levels)).unwrap_err();
                 assert!(error.ends_with("nested too deeply"), "{error}");
             }
         }
@@ -496,6 +624,10 @@ mod tests {
         assert_eq!(parse_line(format!("f{calls}")), Ok(()));
         let arms = "if false { } else ".repeat(100_000);
         assert_eq!(parse_line(format!("{arms}{{ }}")), Ok(()));
+        let arms = "1 -> 2\n".repeat(100_000);
+        assert_eq!(parse_line(format!("match 1 {{\n{arms}}}")), Ok(()));
+        let names: String = (0..100_000).map(|i| format!("a{i}, ")).collect();
+        assert_eq!(parse_line(format!("match 1 {{ [{names}b] -> b }}")), Ok(()));
         let body = "let a = a + b\n".repeat(100_000);
         assert_eq!(parse_line(format!("nailong() {{\n{body}}}")), Ok(()));
     }
@@ -511,6 +643,11 @@ mod tests {
                 c
                 p
                 nailong(q) { b + d + p + q }
+                match e {
+                    (f, g) -> nailong() { f + g }
+                    h -> f
+                }
+                g
             }
         }";
         let program = crate::parse(source).expect("source parses");
@@ -521,6 +658,7 @@ mod tests {
         };
         let mut captures: Vec<&str> = closure.captures.iter().map(|name| &**name).collect();
         captures.sort();
-        assert_eq!(captures, ["a", "c", "d"]);
+        // `f` and `g` are the pattern's inside its arm only.
+        assert_eq!(captures, ["a", "c", "d", "e", "f", "g"]);
     }
 }
