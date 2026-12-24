@@ -110,7 +110,7 @@ nailong main() {
 
 **Interfaces:** Consumes the comment format from Task 1.
 
-- [ ] **Step 1: `01-expressions`** (only `main`, `print`, `str` and literals)
+- [x] **Step 1: `01-expressions`** (only `main`, `print`, `str` and literals)
   - Arithmetic: `1 + 2 * 3` is 7, `(1 + 2) * 3` is 9, `10 - 3 - 2` is 5, `-7 / 2` is -3, `-7 % 2` is -1, `--3` is 3
   - Limits: `9223372036854775807` and `-9223372036854775807 - 1` print correctly
   - Strings: joining, all five escapes, `"é龙"`, `str(12) + "!"`
@@ -119,47 +119,47 @@ nailong main() {
   - Newlines: an expression continues after a trailing `+` and inside `( )`
   - `print(nil)` prints `nil`; 100 nested parentheses work; comments and blank lines are ignored
   - Errors: `unexpected` (stray `)`, a chained `1 < 2 < 3`, `()`, and a line starting with `*`), `unexpected end of file`, `unterminated string`, `unknown escape`, `integer too large`, `type error` (`1 + "a"`, `-"a"`, `not 1`, `1 and true`, `1 < "a"`), `integer overflow` (`+`, `-`, `*`, unary `-`, and lowest `/ -1` and `% -1`), `division by zero` (`/` and `%`), `no main function`, `main takes no arguments`
-- [ ] **Step 2: `02-variables`**
+- [x] **Step 2: `02-variables`**
   - `let`, reuse with `let x = x + 1`, `let` continuing after `=`, and `xiao`, `qi` and `nailongs` as names
   - Errors: `undefined name`, `let` inside an expression (`unexpected`)
-- [ ] **Step 3: `03-if`**
+- [x] **Step 3: `03-if`**
   - `if` as a value, `else if`, no `else` gives `nil`, block scope (an inner `let x` leaves the outer `x` alone), empty block gives `nil`, block ending in `let` gives `nil`
   - Errors: `if 1 { }` is a `type error` at the `1`; `else` on its own line is `unexpected`; an inner variable used outside its block is an `undefined name`
-- [ ] **Step 4: `04-functions`**
+- [x] **Step 4: `04-functions`**
   - Last line is the result, calls before the definition, functions as values, `print(add)` shows `<nailong add>`, locals hide functions and built-ins, `_` repeated as a parameter, `add == 1` is false
   - Errors: `already defined` (function and parameter), `not a function`, `expected 2 arguments, got 1`, `cannot compare functions`, a named function inside a body (`unexpected` at its name)
-- [ ] **Step 5: `05-closures`**
+- [x] **Step 5: `05-closures`**
   - Captures a variable, keeps its value after `let` reuses the name, returned from a function, called directly as `make(1)(2)`, block body inside call parentheses with its own newlines, `let f = nailong() { 1 }` prints as `<nailong>`
   - Error: a closure calling itself is an `undefined name`
-- [ ] **Step 6: `06-recursion`**
+- [x] **Step 6: `06-recursion`**
   - Factorial of 20 is 2432902008176640000, `fib(15)` is 610, mutual `even`/`odd`, 10,000 nested calls return
   - Error: `nailong f(n) { f(n + 1) }` gives `too much recursion`
-- [ ] **Step 7: Check positions.** For every `expect error` with a position, print the source text starting at that line and column. Confirm it begins with what the spec's error table names. Then reread each expected value against the spec.
-- [ ] **Step 8: Run `cargo test`, then commit** `Add test programs for expressions through recursion`. Expected: passes, still pointing to folder 01.
+- [x] **Step 7: Check positions.** For every `expect error` with a position, print the source text starting at that line and column. Confirm it begins with what the spec's error table names. Then reread each expected value against the spec.
+- [x] **Step 8: Run `cargo test`, then commit** `Add test programs for expressions through recursion`. Expected: passes, still pointing to folder 01.
 
 ### Task 3: Test programs 07 to 12
 
 **Files:** Create `.nl` files under `tests/programs/`, following Task 2's rules.
 
-- [ ] **Step 1: `07-lists`**
+- [x] **Step 1: `07-lists`**
   - Literals over several lines, `[1, 2 | [3]]` prints `[1, 2, 3]`, the original list is unchanged, `len`, equality, `["a\n"]` prints `["a\n"]` with the escape showing, building a list by recursion, a list nested 5,000 deep is created and dropped safely
   - `[1, f] == [2, f]` is false
   - Errors: `[1 | 2]` is a `type error` at the `|`, `[f] == [f]` is `cannot compare functions`, `len(1)` is a `type error`, a trailing comma is `unexpected`
-- [ ] **Step 2: `08-tuples`**: printing, nesting, equality, `(1, 2) == [1, 2]` is false, `(5)` is 5
-- [ ] **Step 3: `09-maps`**
+- [x] **Step 2: `08-tuples`**: printing, nesting, equality, `(1, 2) == [1, 2]` is false, `(5)` is 5
+- [x] **Step 3: `09-maps`**
   - `get`, missing key gives `nil`, `put` leaves the original unchanged, repeated key keeps the last value, `len`, equality ignores order, printing sorted across key types (atoms wait for folder 10), tuple and list keys, `10 % 3` still works
   - Errors: a function as a key (literal and `put`) and `get(1, 2)` are each a `type error`
-- [ ] **Step 4: `10-atoms`**: printing `:ok`, equality, `:a == "a"` is false, atoms as map keys sorting between integers and strings
-- [ ] **Step 5: `11-match`**
+- [x] **Step 4: `10-atoms`**: printing `:ok`, equality, `:a == "a"` is false, atoms as map keys sorting between integers and strings
+- [x] **Step 5: `11-match`**
   - Every pattern kind, first match wins, nested patterns, `[]`, `[h | t]`, `[a, b | t]`, exact list lengths, block arms, `match` as a value, an arm's names don't leak out
   - The spec's sample program, printing `sum is 7`
   - Errors: `no match` at `match`, a name twice in one pattern (`already defined`), two arms on one line (`unexpected`)
-- [ ] **Step 6: `12-dragon-syntax`**
+- [x] **Step 6: `12-dragon-syntax`**
   - The counter program from the project synopsis parses: it prints a line before its first `baobaolong`, then gives `dragons arrive in stage 2` there
   - `xiao   qi` with several spaces works; `xiao` and `qi` on separate lines are two names
   - Errors: running `xiao qi`, `<-` and `self()` each give the stage 2 message at the spec's position
-- [ ] **Step 7: Check positions and values** as in Task 2, Step 7.
-- [ ] **Step 8: Run `cargo test`, then commit** `Add test programs for lists through dragon syntax`.
+- [x] **Step 7: Check positions and values** as in Task 2, Step 7.
+- [x] **Step 8: Run `cargo test`, then commit** `Add test programs for lists through dragon syntax`.
 
 ### Task 4: Command line and REPL tests
 
