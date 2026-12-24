@@ -1,0 +1,289 @@
+//! Builds the syntax tree: recursive descent, with precedence climbing for
+//! the binary operators.
+
+use std::collections::HashMap;
+
+use crate::ast::{BinaryOp, Expr, Function, Program};
+use crate::error::Error;
+use crate::lexer::{Lexer, Token, TokenKind};
+use crate::value::Value;
+
+/// How deeply expressions may nest. Every level uses some of Rust's stack, here
+/// and again when the tree is dropped on the caller's thread.
+const MAX_DEPTH: usize = 256;
+
+// Precedence levels, loosest first.
+const OR: u8 = 1;
+const AND: u8 = 2;
+const NOT: u8 = 3;
+const COMPARISON: u8 = 4;
+const SUM: u8 = 5;
+const PRODUCT: u8 = 6;
+const NEGATE: u8 = 7;
+
+fn binary_op(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
+    Some(match kind {
+        TokenKind::Or => (BinaryOp::Or, OR),
+        TokenKind::And => (BinaryOp::And, AND),
+        TokenKind::EqualEqual => (BinaryOp::Equal, COMPARISON),
+        TokenKind::BangEqual => (BinaryOp::NotEqual, COMPARISON),
+        TokenKind::Less => (BinaryOp::Less, COMPARISON),
+        TokenKind::LessEqual => (BinaryOp::LessEqual, COMPARISON),
+        TokenKind::Greater => (BinaryOp::Greater, COMPARISON),
+        TokenKind::GreaterEqual => (BinaryOp::GreaterEqual, COMPARISON),
+        TokenKind::Plus => (BinaryOp::Add, SUM),
+        TokenKind::Minus => (BinaryOp::Subtract, SUM),
+        TokenKind::Star => (BinaryOp::Multiply, PRODUCT),
+        TokenKind::Slash => (BinaryOp::Divide, PRODUCT),
+        TokenKind::Percent => (BinaryOp::Remainder, PRODUCT),
+        _ => return None,
+    })
+}
+
+pub(crate) struct Parser<'a> {
+    lexer: Lexer<'a>,
+    /// The next token, not yet used.
+    token: Token<'a>,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(source: &'a str) -> Result<Self, Error> {
+        let mut lexer = Lexer::new(source);
+        let token = lexer.next_token()?;
+        Ok(Parser {
+            lexer,
+            token,
+            depth: 0,
+        })
+    }
+
+    /// Moves to the next token and returns the one just passed.
+    fn advance(&mut self) -> Result<Token<'a>, Error> {
+        let next = self.lexer.next_token()?;
+        Ok(std::mem::replace(&mut self.token, next))
+    }
+
+    /// The error for a next token that doesn't fit.
+    fn unexpected(&self) -> Error {
+        let message = match self.token.kind {
+            TokenKind::Eof => "unexpected end of file".to_string(),
+            TokenKind::Newline => "unexpected end of line".to_string(),
+            _ => format!("unexpected `{}`", self.token.text),
+        };
+        Error::new(self.token.pos, message)
+    }
+
+    fn expect(&mut self, kind: TokenKind) -> Result<Token<'a>, Error> {
+        if self.token.kind != kind {
+            return Err(self.unexpected());
+        }
+        self.advance()
+    }
+
+    pub fn program(mut self) -> Result<Program, Error> {
+        let mut functions = HashMap::new();
+        loop {
+            if self.token.kind == TokenKind::Newline {
+                self.advance()?;
+            }
+            if self.token.kind == TokenKind::Eof {
+                return Ok(Program { functions });
+            }
+            self.expect(TokenKind::Nailong)?;
+            let name = self.expect(TokenKind::Name)?;
+            if functions.contains_key(name.text) {
+                let message = format!("`{}` is already defined", name.text);
+                return Err(Error::new(name.pos, message));
+            }
+            let function = Function {
+                name_pos: name.pos,
+                params: self.params()?,
+                body: self.block()?,
+            };
+            functions.insert(name.text.to_string(), function);
+        }
+    }
+
+    fn params(&mut self) -> Result<Vec<String>, Error> {
+        self.expect(TokenKind::LeftParen)?;
+        let mut params = Vec::new();
+        while self.token.kind != TokenKind::RightParen {
+            params.push(self.expect(TokenKind::Name)?.text.to_string());
+            if self.token.kind != TokenKind::Comma {
+                break;
+            }
+            self.advance()?;
+            // No trailing comma: another name has to follow.
+            if self.token.kind == TokenKind::RightParen {
+                return Err(self.unexpected());
+            }
+        }
+        self.expect(TokenKind::RightParen)?;
+        Ok(params)
+    }
+
+    fn block(&mut self) -> Result<Vec<Expr>, Error> {
+        self.expect(TokenKind::LeftBrace)?;
+        let mut lines = Vec::new();
+        while self.token.kind != TokenKind::RightBrace {
+            lines.push(self.expr()?);
+            if self.token.kind != TokenKind::RightBrace {
+                self.expect(TokenKind::Newline)?;
+            }
+        }
+        self.advance()?;
+        Ok(lines)
+    }
+
+    fn expr(&mut self) -> Result<Expr, Error> {
+        self.binary(OR)
+    }
+
+    /// An expression using only operators of level `min` or tighter.
+    fn binary(&mut self, min: u8) -> Result<Expr, Error> {
+        let mut left = self.operand(min)?;
+        while let Some((_, level)) = binary_op(&self.token.kind)
+            && level >= min
+        {
+            let mut rest = Vec::new();
+            while let Some((op, next)) = binary_op(&self.token.kind)
+                && next == level
+            {
+                // Comparisons can't be chained.
+                if level == COMPARISON && !rest.is_empty() {
+                    return Err(self.unexpected());
+                }
+                let pos = self.advance()?.pos;
+                rest.push((op, pos, self.binary(level + 1)?));
+            }
+            left = Expr::Binary(Box::new(left), rest);
+        }
+        Ok(left)
+    }
+
+    /// What can stand on either side of a binary operator.
+    fn operand(&mut self, min: u8) -> Result<Expr, Error> {
+        // Every way of nesting one expression in another passes through here.
+        if self.depth == MAX_DEPTH {
+            return Err(Error::new(self.token.pos, "nested too deeply"));
+        }
+        self.depth += 1;
+        let pos = self.token.pos;
+        let expr = match self.token.kind {
+            TokenKind::Minus => {
+                self.advance()?;
+                Expr::Negate(pos, Box::new(self.operand(NEGATE)?))
+            }
+            // `not` is looser than `==` and `+`, so it can't be their operand.
+            TokenKind::Not if min <= NOT => {
+                self.advance()?;
+                Expr::Not(pos, Box::new(self.binary(NOT)?))
+            }
+            TokenKind::LeftParen => {
+                self.advance()?;
+                let inner = self.expr()?;
+                self.expect(TokenKind::RightParen)?;
+                inner
+            }
+            TokenKind::Name => {
+                let name = self.advance()?.text.to_string();
+                let args = self.args()?;
+                Expr::Call { name, pos, args }
+            }
+            _ => Expr::Literal(self.literal()?),
+        };
+        self.depth -= 1;
+        Ok(expr)
+    }
+
+    fn literal(&mut self) -> Result<Value, Error> {
+        let value = match &self.token.kind {
+            TokenKind::Int(number) => Value::Int(*number),
+            TokenKind::Str(text) => Value::Str(text.as_str().into()),
+            TokenKind::True => Value::Bool(true),
+            TokenKind::False => Value::Bool(false),
+            TokenKind::Nil => Value::Nil,
+            _ => return Err(self.unexpected()),
+        };
+        self.advance()?;
+        Ok(value)
+    }
+
+    /// The parenthesised arguments of a call.
+    fn args(&mut self) -> Result<Vec<Expr>, Error> {
+        self.expect(TokenKind::LeftParen)?;
+        let mut args = Vec::new();
+        while self.token.kind != TokenKind::RightParen {
+            args.push(self.expr()?);
+            if self.token.kind != TokenKind::Comma {
+                break;
+            }
+            self.advance()?;
+            // No trailing comma: another argument has to follow.
+            if self.token.kind == TokenKind::RightParen {
+                return Err(self.unexpected());
+            }
+        }
+        self.expect(TokenKind::RightParen)?;
+        Ok(args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::MAX_DEPTH;
+
+    /// Parses and drops on a 2 MB thread, as the fuzz target might.
+    /// A stack overflow here aborts the whole test run.
+    fn parse_line(line: String) -> Result<(), String> {
+        let source = format!("nailong main() {{\n{line}\n}}\n");
+        thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || crate::parse(&source).map(drop).map_err(|e| e.to_string()))
+            .expect("thread starts")
+            .join()
+            .expect("parse does not panic")
+    }
+
+    /// Each way of nesting one expression in another: (opening, closing).
+    const NESTING: [(&str, &str); 5] = [
+        ("(", ")"),
+        ("-", ""),
+        ("not ", ""),
+        ("print(", ")"),
+        // The most stack per level: one operator of every precedence.
+        ("true or true and 1 == 1 + 1 * (", ")"),
+    ];
+
+    fn nested(open: &str, close: &str, levels: usize) -> String {
+        format!("{}1{}", open.repeat(levels), close.repeat(levels))
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_parses() {
+        for (open, close) in NESTING {
+            // The innermost `1` is a level too.
+            assert_eq!(parse_line(nested(open, close, MAX_DEPTH - 1)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn deeper_nesting_is_an_error() {
+        for (open, close) in NESTING {
+            for levels in [MAX_DEPTH, 100_000] {
+                let error = parse_line(nested(open, close, levels)).unwrap_err();
+                assert!(error.ends_with("nested too deeply"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_flat_chains_have_no_limit() {
+        for piece in ["1 + ", "1 * 1 - ", "true and ", "1 == 1 or "] {
+            assert_eq!(parse_line(format!("{}1", piece.repeat(100_000))), Ok(()));
+        }
+    }
+}

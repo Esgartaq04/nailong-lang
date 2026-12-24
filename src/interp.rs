@@ -1,0 +1,133 @@
+//! Walks the syntax tree and runs it.
+
+use std::cmp::Ordering;
+use std::io::Write;
+
+use crate::ast::{BinaryOp, Expr, Program};
+use crate::error::{Error, Pos};
+use crate::value::Value;
+
+/// Calls `main`.
+pub(crate) fn run(program: &Program) -> Result<(), Error> {
+    let main = program
+        .functions
+        .get("main")
+        .ok_or_else(|| Error::new(Pos::START, "no main function"))?;
+    if !main.params.is_empty() {
+        return Err(Error::new(main.name_pos, "main takes no arguments"));
+    }
+    for line in &main.body {
+        eval(line)?;
+    }
+    Ok(())
+}
+
+fn eval(expr: &Expr) -> Result<Value, Error> {
+    match expr {
+        Expr::Literal(value) => Ok(value.clone()),
+        Expr::Negate(pos, operand) => match eval(operand)? {
+            Value::Int(number) => number
+                .checked_neg()
+                .map(Value::Int)
+                .ok_or_else(|| Error::new(*pos, "integer overflow")),
+            _ => Err(Error::new(*pos, "type error: `-` needs an integer")),
+        },
+        Expr::Not(pos, operand) => match eval(operand)? {
+            Value::Bool(boolean) => Ok(Value::Bool(!boolean)),
+            _ => Err(Error::new(*pos, "type error: `not` needs true or false")),
+        },
+        Expr::Binary(first, rest) => {
+            let mut value = eval(first)?;
+            for (op, pos, right) in rest {
+                value = match op {
+                    BinaryOp::And | BinaryOp::Or => logic(*op, *pos, value, right)?,
+                    _ => binary(*op, *pos, value, eval(right)?)?,
+                };
+            }
+            Ok(value)
+        }
+        Expr::Call { name, pos, args } => call(name, *pos, args),
+    }
+}
+
+/// `and` and `or`, which look at the right side only when they have to.
+fn logic(op: BinaryOp, pos: Pos, left: Value, right: &Expr) -> Result<Value, Error> {
+    let boolean = |value| match value {
+        Value::Bool(boolean) => Ok(boolean),
+        _ => Err(Error::new(pos, "type error: expected true or false")),
+    };
+    let left = boolean(left)?;
+    // `true or x` and `false and x` are settled by the left side alone.
+    if left == (op == BinaryOp::Or) {
+        return Ok(Value::Bool(left));
+    }
+    Ok(Value::Bool(boolean(eval(right)?)?))
+}
+
+/// The operators that always need both sides.
+fn binary(op: BinaryOp, pos: Pos, left: Value, right: Value) -> Result<Value, Error> {
+    use BinaryOp::*;
+    match (op, left, right) {
+        (Equal, left, right) => Ok(Value::Bool(left == right)),
+        (NotEqual, left, right) => Ok(Value::Bool(left != right)),
+        (Add, Value::Str(left), Value::Str(right)) => {
+            Ok(Value::Str(format!("{left}{right}").into()))
+        }
+        (Less | LessEqual | Greater | GreaterEqual, Value::Int(left), Value::Int(right)) => {
+            Ok(compare(op, left.cmp(&right)))
+        }
+        // Rust orders strings by their bytes, which is what Nailong wants.
+        (Less | LessEqual | Greater | GreaterEqual, Value::Str(left), Value::Str(right)) => {
+            Ok(compare(op, left.cmp(&right)))
+        }
+        (Add | Subtract | Multiply | Divide | Remainder, Value::Int(left), Value::Int(right)) => {
+            arithmetic(op, pos, left, right)
+        }
+        _ => Err(Error::new(pos, "type error: wrong types for this operator")),
+    }
+}
+
+fn compare(op: BinaryOp, order: Ordering) -> Value {
+    Value::Bool(match op {
+        BinaryOp::Less => order.is_lt(),
+        BinaryOp::LessEqual => order.is_le(),
+        BinaryOp::Greater => order.is_gt(),
+        _ => order.is_ge(),
+    })
+}
+
+fn arithmetic(op: BinaryOp, pos: Pos, left: i64, right: i64) -> Result<Value, Error> {
+    if right == 0 && matches!(op, BinaryOp::Divide | BinaryOp::Remainder) {
+        return Err(Error::new(pos, "division by zero"));
+    }
+    // The `checked_` methods give `None` where `+` and friends would panic.
+    let result = match op {
+        BinaryOp::Add => left.checked_add(right),
+        BinaryOp::Subtract => left.checked_sub(right),
+        BinaryOp::Multiply => left.checked_mul(right),
+        BinaryOp::Divide => left.checked_div(right),
+        _ => left.checked_rem(right),
+    };
+    result
+        .map(Value::Int)
+        .ok_or_else(|| Error::new(pos, "integer overflow"))
+}
+
+/// Only the built-ins `print` and `str` can be called so far.
+fn call(name: &str, pos: Pos, args: &[Expr]) -> Result<Value, Error> {
+    if !matches!(name, "print" | "str") {
+        return Err(Error::new(pos, format!("undefined name `{name}`")));
+    }
+    let values = args.iter().map(eval).collect::<Result<Vec<_>, _>>()?;
+    let [value] = values.as_slice() else {
+        let message = format!("expected 1 arguments, got {}", values.len());
+        return Err(Error::new(pos, message));
+    };
+    if name == "str" {
+        return Ok(Value::Str(value.to_string().into()));
+    }
+    // Not `println!`, which panics if stdout is closed.
+    writeln!(std::io::stdout(), "{value}")
+        .map_err(|e| Error::new(pos, format!("cannot print: {e}")))?;
+    Ok(Value::Nil)
+}
