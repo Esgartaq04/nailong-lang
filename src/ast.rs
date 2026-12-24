@@ -38,6 +38,12 @@ pub(crate) enum Line {
 #[derive(Debug)]
 pub(crate) enum Expr {
     Literal(Value),
+    /// `[a, b | rest]`.
+    List {
+        items: Vec<Expr>,
+        /// The list the items go in front of, and where the `|` is.
+        rest: Option<(Pos, Box<Expr>)>,
+    },
     /// Reading a variable.
     Name(String, Pos),
     /// `nailong(..) { .. }`.

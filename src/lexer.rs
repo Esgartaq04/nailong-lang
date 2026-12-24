@@ -31,6 +31,9 @@ pub(crate) enum TokenKind {
     RightParen,
     LeftBrace,
     RightBrace,
+    LeftBracket,
+    RightBracket,
+    Bar,
     Comma,
     Plus,
     Minus,
@@ -58,6 +61,7 @@ impl TokenKind {
             // `Newline` is here so that blank lines give only one token.
             Newline
                 | LeftBrace
+                | Bar
                 | Comma
                 | And
                 | Or
@@ -81,7 +85,7 @@ impl TokenKind {
         use TokenKind::*;
         matches!(
             self,
-            Int(_) | Str(_) | Name | True | False | Nil | RightParen | RightBrace
+            Int(_) | Str(_) | Name | True | False | Nil | RightParen | RightBrace | RightBracket
         )
     }
 }
@@ -173,8 +177,8 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 '\n' => {
-                    let in_parens = self.brackets.last() == Some(&'(');
-                    if !self.newline_counts || in_parens {
+                    let enclosed = matches!(self.brackets.last(), Some('(' | '['));
+                    if !self.newline_counts || enclosed {
                         continue;
                     }
                     TokenKind::Newline
@@ -187,6 +191,10 @@ impl<'a> Lexer<'a> {
                     self.brackets.push(c);
                     TokenKind::LeftBrace
                 }
+                '[' => {
+                    self.brackets.push(c);
+                    TokenKind::LeftBracket
+                }
                 // The parser rejects brackets that don't match.
                 ')' => {
                     self.brackets.pop();
@@ -196,6 +204,11 @@ impl<'a> Lexer<'a> {
                     self.brackets.pop();
                     TokenKind::RightBrace
                 }
+                ']' => {
+                    self.brackets.pop();
+                    TokenKind::RightBracket
+                }
+                '|' => TokenKind::Bar,
                 ',' => TokenKind::Comma,
                 '+' => TokenKind::Plus,
                 '-' => TokenKind::Minus,
@@ -301,8 +314,11 @@ mod tests {
     }
 
     #[test]
-    fn newlines_count_in_braces_but_not_in_parentheses() {
+    fn newlines_count_in_braces_but_not_in_parentheses_or_brackets() {
         assert_eq!(newlines("(a\nb)"), 0);
+        assert_eq!(newlines("[\na\n|\nb\n]"), 0);
+        assert_eq!(newlines("a |\nb"), 0);
+        assert_eq!(newlines("[{a\nb}\n]"), 1);
         assert_eq!(newlines("({a\nb})"), 1);
         assert_eq!(newlines("({(a\nb)\n})"), 1);
         assert_eq!(newlines("\n\na\n\n// comment\n\nb +\nc"), 1);

@@ -73,8 +73,9 @@ impl<'a> Parser<'a> {
         Ok(std::mem::replace(&mut self.token, next))
     }
 
-    /// Rejects a next token that starts a new line. Inside parentheses the lexer
-    /// gives no `Newline`, so the line numbers have to be compared.
+    /// Rejects a next token that starts a new line. Inside parentheses and
+    /// square brackets the lexer gives no `Newline`, so the line numbers have to
+    /// be compared.
     fn same_line(&self) -> Result<(), Error> {
         if self.token.pos.line != self.previous_line {
             return Err(self.unexpected());
@@ -241,6 +242,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RightParen)?;
                 inner
             }
+            TokenKind::LeftBracket => self.list()?,
             TokenKind::Name => {
                 let name = self.advance()?.text;
                 self.names.read(name);
@@ -315,20 +317,41 @@ impl<'a> Parser<'a> {
     /// The parenthesised arguments of a call.
     fn args(&mut self) -> Result<Vec<Expr>, Error> {
         self.expect(TokenKind::LeftParen)?;
-        let mut args = Vec::new();
-        while self.token.kind != TokenKind::RightParen {
-            args.push(self.expr()?);
+        let args = self.items(TokenKind::RightParen)?;
+        self.expect(TokenKind::RightParen)?;
+        Ok(args)
+    }
+
+    /// `[items]` or `[items | rest]`.
+    fn list(&mut self) -> Result<Expr, Error> {
+        self.expect(TokenKind::LeftBracket)?;
+        let items = self.items(TokenKind::RightBracket)?;
+        let mut rest = None;
+        // A rest needs at least one item before it.
+        if self.token.kind == TokenKind::Bar && !items.is_empty() {
+            let pos = self.advance()?.pos;
+            rest = Some((pos, Box::new(self.expr()?)));
+        }
+        self.expect(TokenKind::RightBracket)?;
+        Ok(Expr::List { items, rest })
+    }
+
+    /// Expressions with commas between them, up to `close` or whatever else
+    /// follows the last one.
+    fn items(&mut self, close: TokenKind) -> Result<Vec<Expr>, Error> {
+        let mut items = Vec::new();
+        while self.token.kind != close {
+            items.push(self.expr()?);
             if self.token.kind != TokenKind::Comma {
                 break;
             }
             self.advance()?;
-            // No trailing comma: another argument has to follow.
-            if self.token.kind == TokenKind::RightParen {
+            // No trailing comma: another item has to follow.
+            if self.token.kind == close {
                 return Err(self.unexpected());
             }
         }
-        self.expect(TokenKind::RightParen)?;
-        Ok(args)
+        Ok(items)
     }
 }
 
@@ -352,7 +375,7 @@ mod tests {
     }
 
     /// Each way of nesting one expression in another: (opening, closing).
-    const NESTING: [(&str, &str); 15] = [
+    const NESTING: [(&str, &str); 19] = [
         ("(", ")"),
         ("-", ""),
         ("not ", ""),
@@ -372,6 +395,11 @@ mod tests {
         ("nailong() { ", " }"),
         ("nailong(a) { ", " }(1)"),
         ("true or true and 1 == 1 + 1 * nailong() { ", " }"),
+        // Lists: an item, a later item, a rest, and the most stack per level.
+        ("[", "]"),
+        ("[1, ", "]"),
+        ("[1 | ", "]"),
+        ("true or true and 1 == 1 + 1 * [1 | ", "]"),
     ];
 
     fn nested(open: &str, close: &str, levels: usize) -> String {
@@ -420,6 +448,8 @@ mod tests {
         for piece in ["1 + ", "1 * 1 - ", "true and ", "1 == 1 or "] {
             assert_eq!(parse_line(format!("{}1", piece.repeat(100_000))), Ok(()));
         }
+        let items = "1, ".repeat(100_000);
+        assert_eq!(parse_line(format!("[{items}1 | []]")), Ok(()));
         let calls = "()".repeat(100_000);
         assert_eq!(parse_line(format!("f{calls}")), Ok(()));
         let arms = "if false { } else ".repeat(100_000);

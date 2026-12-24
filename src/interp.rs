@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
 use crate::error::{Error, Pos};
+use crate::list::List;
 use crate::scope::Variables;
 use crate::value::{Builtin, Closure, Value};
 
@@ -78,6 +79,7 @@ impl Interpreter<'_> {
     fn eval(&self, expr: &Expr, variables: &mut Variables) -> Result<Value, Error> {
         match expr {
             Expr::Literal(value) => Ok(value.clone()),
+            Expr::List { items, rest } => self.list(items, rest, variables),
             Expr::Name(name, pos) => self.read(name, *pos, variables),
             Expr::Closure(function) => Ok(close(function, variables)),
             Expr::Negate(pos, operand) => self.negate(*pos, operand, variables),
@@ -90,6 +92,25 @@ impl Interpreter<'_> {
             } => self.calls(callee, *pos, arg_lists, variables),
             Expr::If { arms, otherwise } => self.choose(arms, otherwise, variables),
         }
+    }
+
+    /// The items and then the rest, worked out left to right.
+    fn list(
+        &self,
+        items: &[Expr],
+        rest: &Option<(Pos, Box<Expr>)>,
+        variables: &mut Variables,
+    ) -> Result<Value, Error> {
+        let items = self.values(items, variables)?;
+        let rest = match rest {
+            None => List::default(),
+            Some((pos, rest)) => match self.eval(rest, variables)? {
+                Value::List(list) => list,
+                _ => return Err(Error::new(*pos, "type error: `|` needs a list after it")),
+            },
+        };
+        let items = items.into_iter().rev();
+        Ok(Value::List(items.fold(rest, List::prepend)))
     }
 
     fn negate(&self, pos: Pos, operand: &Expr, variables: &mut Variables) -> Result<Value, Error> {
@@ -202,7 +223,7 @@ impl Interpreter<'_> {
         self.call(function, captured, values, pos)
     }
 
-    /// The arguments of a call, worked out left to right.
+    /// The arguments of a call, or the items of a list, worked out left to right.
     fn values(&self, args: &[Expr], variables: &mut Variables) -> Result<Vec<Value>, Error> {
         // A loop, not `map` and `collect`, which in a debug build put several
         // more stack frames under every nested call.
@@ -333,12 +354,24 @@ fn wrong_count(expected: usize, got: usize, pos: Pos) -> Error {
 }
 
 fn call_builtin(builtin: Builtin, args: &[Value], pos: Pos) -> Result<Value, Error> {
-    // Both take one argument.
+    // Each takes one argument.
     let [value] = args else {
         return Err(wrong_count(1, args.len(), pos));
     };
     match builtin {
         Builtin::Str => Ok(Value::Str(value.to_string().into())),
+        Builtin::Len => {
+            let len = match value {
+                Value::Str(text) => text.chars().count(),
+                Value::List(list) => list.len(),
+                _ => {
+                    let message = "type error: `len` needs a string or a list";
+                    return Err(Error::new(pos, message));
+                }
+            };
+            // Fits: a length is bounded by the memory there is.
+            Ok(Value::Int(len as i64))
+        }
         Builtin::Print => {
             // Not `println!`, which panics if stdout is closed.
             writeln!(std::io::stdout(), "{value}")
@@ -376,6 +409,24 @@ mod tests {
         assert_eq!(run(&nested_calls(10_000)), Ok(()));
     }
 
+    #[test]
+    fn a_list_of_ten_thousand_items_can_be_built_by_recursion() {
+        let source = "nailong range(n) {
+                          if n == 0 { [] } else { [n | range(n - 1)] }
+                      }
+                      nailong same(n) {
+                          if n == 0 { [] } else { [same(n - 1)] }
+                      }
+                      nailong main() {
+                          let a = range(10000)
+                          let b = same(10000)
+                          if len(a) != 10000 or a != range(10000) or b != same(10000) {
+                              missing()
+                          }
+                      }";
+        assert_eq!(run(source), Ok(()));
+    }
+
     // A stack overflow here would abort the whole test run.
     #[test]
     fn endless_recursion_is_an_error() {
@@ -394,10 +445,24 @@ mod tests {
             "nailong f() {{ {open}f(){close} }}
              nailong main() {{ f() }}"
         );
+        // And with a list around every level.
+        let open = "false or true and 1 == 1 + 1 * [1 | ".repeat(254);
+        let close = "]".repeat(254);
+        let lists = format!(
+            "nailong f() {{ {open}f(){close} }}
+             nailong main() {{ f() }}"
+        );
         // Recursion that also builds a closure at every level.
         let wrapping = "nailong f(c) { f(nailong() { c }) }
                         nailong main() { f(nil) }";
-        for source in [nested_calls(u32::MAX), deepest, blocks, wrapping.into()] {
+        let sources = [
+            nested_calls(u32::MAX),
+            deepest,
+            blocks,
+            lists,
+            wrapping.into(),
+        ];
+        for source in sources {
             let error = run(&source).unwrap_err();
             assert!(error.ends_with("too much recursion"), "{error}");
         }

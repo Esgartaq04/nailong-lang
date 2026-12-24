@@ -1,7 +1,8 @@
-use std::fmt;
+use std::fmt::{self, Write};
 use std::sync::Arc;
 
 use crate::ast::Function;
+use crate::list::List;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Value {
@@ -10,6 +11,7 @@ pub(crate) enum Value {
     Str(Arc<str>),
     Bool(bool),
     Nil,
+    List(List),
     /// A top-level function.
     Function(Arc<Function>),
     /// A function made inside other code.
@@ -26,28 +28,44 @@ pub(crate) struct Closure {
 
 impl Closure {
     /// Moves out the values held, leaving none.
-    fn take_values(&mut self) -> impl Iterator<Item = Value> {
-        self.captured.drain(..).map(|(_, value)| value)
+    fn take_values(&mut self, pending: &mut Vec<Value>) {
+        for (_, value) in self.captured.drain(..) {
+            defer(value, pending);
+        }
     }
 }
 
 impl Drop for Closure {
     fn drop(&mut self) {
-        free(self.take_values().collect());
+        let mut pending = Vec::new();
+        self.take_values(&mut pending);
+        free(pending);
+    }
+}
+
+/// Puts `value` on `free`'s list if dropping it here could go deeper. Anything
+/// else is dropped at once, so an emptied holder allocates nothing.
+pub(crate) fn defer(value: Value, pending: &mut Vec<Value>) {
+    if matches!(value, Value::Closure(_) | Value::List(_)) {
+        pending.push(value);
     }
 }
 
 /// Frees values that may hold other values. Dropping them one inside another
 /// would take some stack per level, and a program can nest them without limit,
 /// so what each one holds is moved to a list and freed from there.
-fn free(mut pending: Vec<Value>) {
+pub(crate) fn free(mut pending: Vec<Value>) {
     while let Some(value) = pending.pop() {
         // `into_inner` gives nothing while something else still holds the value.
-        if let Value::Closure(closure) = value
-            && let Some(mut closure) = Arc::into_inner(closure)
-        {
-            pending.extend(closure.take_values());
-            // It is dropped here, empty, so its own `drop` goes no deeper.
+        // What it does give is emptied before it is dropped.
+        match value {
+            Value::Closure(closure) => {
+                if let Some(mut closure) = Arc::into_inner(closure) {
+                    closure.take_values(&mut pending);
+                }
+            }
+            Value::List(list) => list.take_apart(&mut pending),
+            _ => {}
         }
     }
 }
@@ -57,6 +75,7 @@ fn free(mut pending: Vec<Value>) {
 pub(crate) enum Builtin {
     Print,
     Str,
+    Len,
 }
 
 impl Builtin {
@@ -64,6 +83,7 @@ impl Builtin {
         match name {
             "print" => Some(Builtin::Print),
             "str" => Some(Builtin::Str),
+            "len" => Some(Builtin::Len),
             _ => None,
         }
     }
@@ -72,25 +92,59 @@ impl Builtin {
         match self {
             Builtin::Print => "print",
             Builtin::Str => "str",
+            Builtin::Len => "len",
         }
     }
 }
 
+/// Two things still to be compared.
+enum Pair<'a> {
+    Values(&'a Value, &'a Value),
+    /// What is left of two lists.
+    Rests(&'a List, &'a List),
+}
+
 impl Value {
-    /// What `==` says, or `None` for two functions, which can't be compared.
+    /// What `==` says, or `None` if it comes to two functions, which can't be
+    /// compared. Items are compared from the left, up to the first difference.
     pub fn equals(&self, other: &Value) -> Option<bool> {
         use Value::*;
-        Some(match (self, other) {
-            (Function(_) | Closure(_) | Builtin(_), Function(_) | Closure(_) | Builtin(_)) => {
-                return None;
+        // A stack of its own, the next pair last, as lists nest without limit.
+        let mut pending = vec![Pair::Values(self, other)];
+        while let Some(pair) = pending.pop() {
+            let same = match pair {
+                Pair::Values(left, right) => match (left, right) {
+                    (
+                        Function(_) | Closure(_) | Builtin(_),
+                        Function(_) | Closure(_) | Builtin(_),
+                    ) => return None,
+                    (Int(left), Int(right)) => left == right,
+                    (Str(left), Str(right)) => left == right,
+                    (Bool(left), Bool(right)) => left == right,
+                    (Nil, Nil) => true,
+                    (List(left), List(right)) => {
+                        pending.push(Pair::Rests(left, right));
+                        true
+                    }
+                    // Values of different types are unequal.
+                    _ => false,
+                },
+                // Lengths aren't compared first: `[f] == [f, f]` is an error.
+                Pair::Rests(left, right) => match (left.split(), right.split()) {
+                    (Some((left, lefts)), Some((right, rights))) => {
+                        pending.push(Pair::Rests(lefts, rights));
+                        pending.push(Pair::Values(left, right));
+                        true
+                    }
+                    (None, None) => true,
+                    _ => false,
+                },
+            };
+            if !same {
+                return Some(false);
             }
-            (Int(left), Int(right)) => left == right,
-            (Str(left), Str(right)) => left == right,
-            (Bool(left), Bool(right)) => left == right,
-            (Nil, Nil) => true,
-            // Values of different types are unequal.
-            _ => false,
-        })
+        }
+        Some(true)
     }
 }
 
@@ -98,15 +152,72 @@ impl Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Value::Int(number) => write!(f, "{number}"),
+            // Bare only by itself: inside a collection a string is quoted.
             Value::Str(text) => f.write_str(text),
-            Value::Bool(boolean) => write!(f, "{boolean}"),
-            Value::Nil => f.write_str("nil"),
-            Value::Function(function) => write!(f, "<nailong {}>", function.name),
-            Value::Closure(_) => f.write_str("<nailong>"),
-            Value::Builtin(builtin) => write!(f, "<nailong {}>", builtin.name()),
+            _ => write_item(f, self),
         }
     }
+}
+
+/// Something still to be printed.
+enum Piece<'a> {
+    Value(&'a Value),
+    /// What is left of a list after an item.
+    Rest(&'a List),
+}
+
+/// Writes a value as it looks inside a collection.
+fn write_item(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
+    // A stack of its own, the next piece last, as lists nest without limit.
+    let mut pending = vec![Piece::Value(value)];
+    while let Some(piece) = pending.pop() {
+        match piece {
+            Piece::Value(value) => match value {
+                Value::Int(number) => write!(f, "{number}")?,
+                Value::Str(text) => write_quoted(f, text)?,
+                Value::Bool(boolean) => write!(f, "{boolean}")?,
+                Value::Nil => f.write_str("nil")?,
+                Value::List(list) => {
+                    f.write_str("[")?;
+                    match list.split() {
+                        Some((head, tail)) => {
+                            pending.push(Piece::Rest(tail));
+                            pending.push(Piece::Value(head));
+                        }
+                        None => f.write_str("]")?,
+                    }
+                }
+                Value::Function(function) => write!(f, "<nailong {}>", function.name)?,
+                Value::Closure(_) => f.write_str("<nailong>")?,
+                Value::Builtin(builtin) => write!(f, "<nailong {}>", builtin.name())?,
+            },
+            Piece::Rest(list) => match list.split() {
+                Some((head, tail)) => {
+                    f.write_str(", ")?;
+                    pending.push(Piece::Rest(tail));
+                    pending.push(Piece::Value(head));
+                }
+                None => f.write_str("]")?,
+            },
+        }
+    }
+    Ok(())
+}
+
+/// A string as it would be written in source, with the language's escapes only.
+fn write_quoted(f: &mut fmt::Formatter, text: &str) -> fmt::Result {
+    f.write_char('"')?;
+    for c in text.chars() {
+        match c {
+            '\n' => f.write_str("\\n")?,
+            '\t' => f.write_str("\\t")?,
+            '\r' => f.write_str("\\r")?,
+            '\\' => f.write_str("\\\\")?,
+            '"' => f.write_str("\\\"")?,
+            _ => f.write_char(c)?,
+        }
+    }
+    f.write_char('"')
 }
 
 #[cfg(test)]
@@ -116,34 +227,118 @@ mod tests {
     use super::*;
     use crate::error::Pos;
 
-    // A stack overflow here would abort the whole test run.
+    const MANY: usize = 1_000_000;
+
+    /// A stack overflow here would abort the whole test run.
+    fn on_a_small_stack(test: fn()) {
+        thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(test)
+            .expect("thread starts")
+            .join()
+            .expect("the test passes");
+    }
+
+    fn function() -> Arc<Function> {
+        Arc::new(Function {
+            name: String::new(),
+            name_pos: Pos::START,
+            params: Vec::new(),
+            captures: Vec::new(),
+            body: Vec::new(),
+        })
+    }
+
+    fn closure(function: &Arc<Function>, captured: Vec<(Arc<str>, Value)>) -> Value {
+        Value::Closure(Arc::new(Closure {
+            function: function.clone(),
+            captured,
+        }))
+    }
+
+    fn list<const N: usize>(items: [Value; N]) -> Value {
+        let items = items.into_iter().rev();
+        Value::List(items.fold(List::default(), List::prepend))
+    }
+
+    /// `MANY` items, each a clone of `item`, in front of `[last]`.
+    fn long(item: &Value, last: Value) -> Value {
+        let mut chain = List::default().prepend(last);
+        for _ in 0..MANY {
+            chain = chain.prepend(item.clone());
+        }
+        Value::List(chain)
+    }
+
+    /// `[[[..bottom..]]]`, `MANY` deep.
+    fn deep(bottom: Value) -> Value {
+        (0..MANY).fold(bottom, |inner, _| list([inner]))
+    }
+
     #[test]
     fn a_long_chain_of_closures_is_freed_on_a_small_stack() {
-        let free_a_chain = || {
-            let function = Arc::new(Function {
-                name: String::new(),
-                name_pos: Pos::START,
-                params: Vec::new(),
-                captures: Vec::new(),
-                body: Vec::new(),
-            });
+        on_a_small_stack(|| {
+            let function = function();
             let mut chain = Value::Nil;
-            for _ in 0..1_000_000 {
+            for _ in 0..MANY {
                 // Each link holds the one before twice, so it is shared.
-                chain = Value::Closure(Arc::new(Closure {
-                    function: function.clone(),
-                    captured: vec![("a".into(), chain.clone()), ("b".into(), chain)],
-                }));
+                let captured = vec![("a".into(), chain.clone()), ("b".into(), chain)];
+                chain = closure(&function, captured);
             }
             drop(chain);
             // Every link let go of the function, so every link was freed.
             assert_eq!(Arc::strong_count(&function), 1);
-        };
-        thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(free_a_chain)
-            .expect("thread starts")
-            .join()
-            .expect("the chain is freed");
+        });
+    }
+
+    #[test]
+    fn long_and_deep_lists_are_freed_on_a_small_stack() {
+        on_a_small_stack(|| {
+            let text: Arc<str> = "x".into();
+            let item = Value::Str(text.clone());
+            drop(long(&item, item.clone()));
+            drop(deep(item.clone()));
+            // Both ways at once, through closures, each level held twice.
+            let function = function();
+            let mut chain = item;
+            for level in 0..MANY {
+                chain = match level % 3 {
+                    0 => list([chain.clone(), chain]),
+                    // Nested in the rest's place, after another item.
+                    1 => list([Value::Nil, chain]),
+                    _ => closure(&function, vec![("a".into(), chain)]),
+                };
+            }
+            drop(chain);
+            assert_eq!(Arc::strong_count(&text), 1);
+            assert_eq!(Arc::strong_count(&function), 1);
+        });
+    }
+
+    #[test]
+    fn long_and_deep_lists_are_printed_on_a_small_stack() {
+        on_a_small_stack(|| {
+            let long = long(&Value::Nil, Value::Nil).to_string();
+            assert_eq!(long, format!("[{}nil]", "nil, ".repeat(MANY)));
+            let deep = deep(Value::Nil).to_string();
+            let (open, close) = ("[".repeat(MANY), "]".repeat(MANY));
+            assert_eq!(deep, format!("{open}nil{close}"));
+        });
+    }
+
+    #[test]
+    fn long_and_deep_lists_are_compared_on_a_small_stack() {
+        on_a_small_stack(|| {
+            let (zero, one) = (Value::Int(0), Value::Int(1));
+            let a = long(&zero, zero.clone());
+            assert_eq!(a.equals(&long(&zero, zero.clone())), Some(true));
+            // The difference is at the far end.
+            assert_eq!(a.equals(&long(&zero, one.clone())), Some(false));
+            let a = deep(zero.clone());
+            assert_eq!(a.equals(&deep(zero)), Some(true));
+            assert_eq!(a.equals(&deep(one)), Some(false));
+            let builtin = Value::Builtin(Builtin::Len);
+            assert_eq!(deep(builtin.clone()).equals(&deep(builtin)), None);
+        });
     }
 }

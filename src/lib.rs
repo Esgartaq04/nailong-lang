@@ -5,6 +5,7 @@ mod captures;
 mod error;
 mod interp;
 mod lexer;
+mod list;
 mod parser;
 mod scope;
 mod value;
