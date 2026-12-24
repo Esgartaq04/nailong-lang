@@ -19,6 +19,9 @@ pub(crate) struct Variables {
     /// Names bound in the open blocks, with what each held before its block.
     replaced: Vec<(String, Option<Variable>)>,
     depth: usize,
+    /// True where a name that is not here may be a REPL session's variable: in
+    /// a named function and in what is typed at the prompt, not in a closure.
+    pub sees_session: bool,
 }
 
 impl Variables {

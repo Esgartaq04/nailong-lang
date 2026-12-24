@@ -12,6 +12,9 @@ impl Pos {
     pub const START: Pos = Pos { line: 1, col: 1 };
 }
 
+/// The message for source that stops too soon, and for nothing else.
+const END_OF_INPUT: &str = "unexpected end of file";
+
 /// What `parse` and `run` report. It prints as `line:col: message`.
 #[derive(Debug)]
 pub struct Error {
@@ -25,6 +28,17 @@ impl Error {
             pos,
             message: message.into(),
         }
+    }
+
+    pub(crate) fn end_of_input(pos: Pos) -> Error {
+        Error::new(pos, END_OF_INPUT)
+    }
+
+    /// Whether the only thing wrong is that the source ended, so that more of it
+    /// could help. Told by the message, because a field would make every `Result`
+    /// bigger and so allow less recursion.
+    pub(crate) fn input_ended(&self) -> bool {
+        self.message == END_OF_INPUT
     }
 }
 

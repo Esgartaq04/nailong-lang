@@ -13,6 +13,15 @@ pub struct Program {
     pub(crate) functions: HashMap<String, Arc<Function>>,
 }
 
+/// One thing typed at the REPL.
+#[derive(Debug)]
+pub(crate) enum Entry {
+    /// A named function.
+    Function(Arc<Function>),
+    /// A `let` or an expression.
+    Line(Line),
+}
+
 #[derive(Debug)]
 pub(crate) struct Function {
     /// What a top-level function prints as. Empty for a closure.

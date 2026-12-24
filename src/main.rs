@@ -7,17 +7,21 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const NAILONG_ERROR: u8 = 1;
-/// Bad command-line use, or a file that can't be read.
+/// Bad command-line use, or a file or stdin that can't be read.
 const USAGE_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
     // `args_os`, because `args` panics on an argument that isn't Unicode.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [] => match nailong::repl() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(USAGE_ERROR, format!("the REPL stopped: {e}")),
+        },
         [command, path] if command == "run" => run_file(Path::new(path)),
         _ => fail(
             USAGE_ERROR,
-            "usage: nailong run file.nl (the REPL is not built yet)",
+            "usage: nailong (opens the REPL) or nailong run file.nl",
         ),
     }
 }

@@ -271,6 +271,11 @@ impl Value {
         Some(Ordering::Equal)
     }
 
+    /// The value as it looks inside a collection, where a string has quotes.
+    pub fn quoted(&self) -> impl fmt::Display {
+        fmt::from_fn(|f| write_item(f, self))
+    }
+
     /// Where its type comes in the order of map keys.
     fn rank(&self) -> u8 {
         match self {

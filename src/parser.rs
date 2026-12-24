@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::ast::{Arm, BinaryOp, Expr, Function, IfArm, Line, Pattern, Program};
+use crate::ast::{Arm, BinaryOp, Entry, Expr, Function, IfArm, Line, Pattern, Program};
 use crate::captures::Names;
 use crate::error::{Error, Pos};
 use crate::lexer::{Lexer, Token, TokenKind};
@@ -86,7 +86,7 @@ impl<'a> Parser<'a> {
     /// The error for a next token that doesn't fit.
     fn unexpected(&self) -> Error {
         let message = match self.token.kind {
-            TokenKind::Eof => "unexpected end of file".to_string(),
+            TokenKind::Eof => return Error::end_of_input(self.token.pos),
             TokenKind::Newline => "unexpected end of line".to_string(),
             _ => format!("unexpected `{}`", self.token.text),
         };
@@ -117,6 +117,40 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Program { functions })
+    }
+
+    /// The one entry of a REPL source, or nothing if it holds only blank lines
+    /// and comments.
+    pub fn repl_entry(mut self) -> Result<Option<Entry>, Error> {
+        if self.token.kind == TokenKind::Eof {
+            return Ok(None);
+        }
+        // Only the token after `nailong` tells a named function from a closure,
+        // so a copy of the lexer looks ahead at it.
+        let named = self.token.kind == TokenKind::Nailong
+            && matches!(
+                self.lexer.clone().next_token(),
+                Ok(Token {
+                    kind: TokenKind::Name,
+                    ..
+                })
+            );
+        let entry = if named {
+            self.advance()?;
+            let name = self.expect(TokenKind::Name)?;
+            let function = self.function(name.text.to_string(), name.pos)?;
+            Entry::Function(Arc::new(function))
+        } else {
+            Entry::Line(self.line()?)
+        };
+        // Nothing else may follow on the line.
+        if self.token.kind == TokenKind::Newline {
+            self.advance()?;
+        }
+        if self.token.kind != TokenKind::Eof {
+            return Err(self.unexpected());
+        }
+        Ok(Some(entry))
     }
 
     /// `(params) { body }`, after a function's name or a closure's `nailong`.

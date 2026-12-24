@@ -1,6 +1,7 @@
 //! Walks the syntax tree and runs it.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -39,16 +40,38 @@ pub(crate) fn run(program: &Program) -> Result<(), Error> {
     if !main.params.is_empty() {
         return Err(Error::new(main.name_pos, "main takes no arguments"));
     }
+    // A program that is run has no session.
+    let session = HashMap::new();
     let interpreter = Interpreter {
-        program,
+        functions: &program.functions,
+        session: &session,
         stack_start: stack_address(),
     };
     interpreter.call(main, &[], Vec::new(), main.name_pos)?;
     Ok(())
 }
 
+/// Works out an expression typed at the REPL, which sees the session's
+/// variables. The thread needs `STACK_SIZE` bytes of stack.
+pub(crate) fn evaluate(
+    functions: &HashMap<String, Arc<Function>>,
+    session: &HashMap<String, Value>,
+    expr: &Expr,
+) -> Result<Value, Error> {
+    let interpreter = Interpreter {
+        functions,
+        session,
+        stack_start: stack_address(),
+    };
+    let mut variables = Variables::default();
+    variables.sees_session = true;
+    interpreter.eval(expr, &mut variables)
+}
+
 struct Interpreter<'a> {
-    program: &'a Program,
+    functions: &'a HashMap<String, Arc<Function>>,
+    /// A REPL session's variables, at their latest values.
+    session: &'a HashMap<String, Value>,
     /// `stack_address` before anything ran.
     stack_start: usize,
 }
@@ -84,7 +107,7 @@ impl Interpreter<'_> {
             Expr::List { items, rest } => self.list(items, rest, variables),
             Expr::Map(entries) => self.map(entries, variables),
             Expr::Name(name, pos) => self.read(name, *pos, variables),
-            Expr::Closure(function) => Ok(close(function, variables)),
+            Expr::Closure(function) => Ok(self.close(function, variables)),
             Expr::Negate(pos, operand) => self.negate(*pos, operand, variables),
             Expr::Not(pos, operand) => self.not(*pos, operand, variables),
             Expr::Binary(first, rest) => self.chain(first, rest, variables),
@@ -231,14 +254,34 @@ impl Interpreter<'_> {
         Err(Error::new(pos, "no match"))
     }
 
-    /// What a name means: a local hides a top-level function, which hides a
+    /// The variable a name stands for here, if it stands for one.
+    fn variable<'v>(&'v self, name: &str, variables: &'v Variables) -> Option<&'v Value> {
+        let session = || self.session.get(name).filter(|_| variables.sees_session);
+        variables.get(name).or_else(session)
+    }
+
+    /// A closure keeps the values its names have now. A name that is not a
+    /// variable here is left to mean a top-level function or a built-in.
+    fn close(&self, function: &Arc<Function>, variables: &Variables) -> Value {
+        let captured = function
+            .captures
+            .iter()
+            .filter_map(|name| Some((name.clone(), self.variable(name, variables)?.clone())))
+            .collect();
+        Value::Closure(Arc::new(Closure {
+            function: function.clone(),
+            captured,
+        }))
+    }
+
+    /// What a name means: a variable hides a top-level function, which hides a
     /// built-in.
     fn read(&self, name: &str, pos: Pos, variables: &Variables) -> Result<Value, Error> {
-        if let Some(value) = variables.get(name) {
+        if let Some(value) = self.variable(name, variables) {
             return Ok(value.clone());
         }
         // `_` can't be read, even if a function has that name.
-        if let Some(function) = self.program.functions.get(name)
+        if let Some(function) = self.functions.get(name)
             && name != "_"
         {
             return Ok(Value::Function(function.clone()));
@@ -301,6 +344,8 @@ impl Interpreter<'_> {
             return Err(Error::new(pos, "too much recursion"));
         }
         let mut variables = Variables::default();
+        // Only a named function has a name.
+        variables.sees_session = !function.name.is_empty();
         for (name, value) in captured {
             variables.bind(name, value.clone());
         }
@@ -330,20 +375,6 @@ impl Interpreter<'_> {
         }
         Ok(Value::Bool(boolean(self.eval(right, variables)?)?))
     }
-}
-
-/// A closure keeps the values its names have now. A name that is not a
-/// variable here is left to mean a top-level function or a built-in.
-fn close(function: &Arc<Function>, variables: &Variables) -> Value {
-    let captured = function
-        .captures
-        .iter()
-        .filter_map(|name| Some((name.clone(), variables.get(name)?.clone())))
-        .collect();
-    Value::Closure(Arc::new(Closure {
-        function: function.clone(),
-        captured,
-    }))
 }
 
 /// Whether `value` fits `pattern`, adding what the pattern's names stand for to

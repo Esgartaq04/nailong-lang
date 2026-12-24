@@ -122,6 +122,7 @@ pub(crate) struct Token<'a> {
     pub text: &'a str,
 }
 
+#[derive(Clone)]
 pub(crate) struct Lexer<'a> {
     /// The source not read yet.
     rest: &'a str,
