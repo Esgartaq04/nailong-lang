@@ -38,6 +38,8 @@ pub(crate) enum Line {
 #[derive(Debug)]
 pub(crate) enum Expr {
     Literal(Value),
+    /// `(a, b)`: two items or more, as `(a)` is only `a`.
+    Tuple(Vec<Expr>),
     /// `[a, b | rest]`.
     List {
         items: Vec<Expr>,

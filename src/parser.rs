@@ -238,9 +238,17 @@ impl<'a> Parser<'a> {
             TokenKind::If => self.if_expr()?,
             TokenKind::LeftParen => {
                 self.advance()?;
-                let inner = self.expr()?;
+                let items = self.items(TokenKind::RightParen)?;
+                // `()` is an error, at the `)`.
+                if items.is_empty() {
+                    return Err(self.unexpected());
+                }
                 self.expect(TokenKind::RightParen)?;
-                inner
+                // One item in parentheses is just that item.
+                match <[Expr; 1]>::try_from(items) {
+                    Ok([only]) => only,
+                    Err(items) => Expr::Tuple(items),
+                }
             }
             TokenKind::LeftBracket => self.list()?,
             TokenKind::Name => {
@@ -374,7 +382,7 @@ mod tests {
     }
 
     /// Each way of nesting one expression in another: (opening, closing).
-    const NESTING: [(&str, &str); 19] = [
+    const NESTING: [(&str, &str); 22] = [
         ("(", ")"),
         ("-", ""),
         ("not ", ""),
@@ -399,6 +407,10 @@ mod tests {
         ("[1, ", "]"),
         ("[1 | ", "]"),
         ("true or true and 1 == 1 + 1 * [1 | ", "]"),
+        // Tuples: the first item, the last, and the most stack per level.
+        ("(", ", 1)"),
+        ("(1, ", ")"),
+        ("true or true and 1 == 1 + 1 * (1, ", ")"),
     ];
 
     fn nested(open: &str, close: &str, levels: usize) -> String {
@@ -449,6 +461,7 @@ mod tests {
         }
         let items = "1, ".repeat(100_000);
         assert_eq!(parse_line(format!("[{items}1 | []]")), Ok(()));
+        assert_eq!(parse_line(format!("({items}1)")), Ok(()));
         let calls = "()".repeat(100_000);
         assert_eq!(parse_line(format!("f{calls}")), Ok(()));
         let arms = "if false { } else ".repeat(100_000);

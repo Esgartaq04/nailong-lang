@@ -11,12 +11,36 @@ pub(crate) enum Value {
     Str(Arc<str>),
     Bool(bool),
     Nil,
+    Tuple(Arc<Tuple>),
     List(List),
     /// A top-level function.
     Function(Arc<Function>),
     /// A function made inside other code.
     Closure(Arc<Closure>),
     Builtin(Builtin),
+}
+
+/// Behind an `Arc`, so that cloning a tuple copies no items.
+#[derive(Debug)]
+pub(crate) struct Tuple {
+    pub items: Vec<Value>,
+}
+
+impl Tuple {
+    /// Moves out the values held, leaving none.
+    fn take_values(&mut self, pending: &mut Vec<Value>) {
+        for value in self.items.drain(..) {
+            defer(value, pending);
+        }
+    }
+}
+
+impl Drop for Tuple {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        self.take_values(&mut pending);
+        free(pending);
+    }
 }
 
 #[derive(Debug)]
@@ -49,7 +73,7 @@ pub(crate) fn defer(value: Value, pending: &mut Vec<Value>) {
     // No `_` arm, here or in `free`: a new kind of value has to be placed.
     match &value {
         Value::List(list) if list.len() == 0 => {}
-        Value::Closure(_) | Value::List(_) => pending.push(value),
+        Value::Closure(_) | Value::Tuple(_) | Value::List(_) => pending.push(value),
         Value::Int(_)
         | Value::Str(_)
         | Value::Bool(_)
@@ -70,6 +94,11 @@ pub(crate) fn free(mut pending: Vec<Value>) {
             Value::Closure(closure) => {
                 if let Some(mut closure) = Arc::into_inner(closure) {
                     closure.take_values(&mut pending);
+                }
+            }
+            Value::Tuple(tuple) => {
+                if let Some(mut tuple) = Arc::into_inner(tuple) {
+                    tuple.take_values(&mut pending);
                 }
             }
             Value::List(list) => list.take_apart(&mut pending),
@@ -113,6 +142,8 @@ impl Builtin {
 /// Two things still to be compared.
 enum Pair<'a> {
     Values(&'a Value, &'a Value),
+    /// What is left of two tuples.
+    Items(&'a [Value], &'a [Value]),
     /// What is left of two lists.
     Rests(&'a List, &'a List),
 }
@@ -122,7 +153,7 @@ impl Value {
     /// compared. Items are compared from the left, up to the first difference.
     pub fn equals(&self, other: &Value) -> Option<bool> {
         use Value::*;
-        // A stack of its own, the next pair last, as lists nest without limit.
+        // A stack of its own, the next pair last, as values nest without limit.
         let mut pending = vec![Pair::Values(self, other)];
         while let Some(pair) = pending.pop() {
             let same = match pair {
@@ -135,6 +166,10 @@ impl Value {
                     (Str(left), Str(right)) => left == right,
                     (Bool(left), Bool(right)) => left == right,
                     (Nil, Nil) => true,
+                    (Tuple(left), Tuple(right)) => {
+                        pending.push(Pair::Items(&left.items, &right.items));
+                        true
+                    }
                     (List(left), List(right)) => {
                         pending.push(Pair::Rests(left, right));
                         true
@@ -142,12 +177,22 @@ impl Value {
                     // Values of different types are unequal. The left kinds are
                     // all named, so that a new one can't end up here unnoticed.
                     (
-                        Int(_) | Str(_) | Bool(_) | Nil | List(_) | Function(_) | Closure(_)
-                        | Builtin(_),
+                        Int(_) | Str(_) | Bool(_) | Nil | Tuple(_) | List(_) | Function(_)
+                        | Closure(_) | Builtin(_),
                         _,
                     ) => false,
                 },
-                // Lengths aren't compared first: `[f] == [f, f]` is an error.
+                // Lengths aren't compared first: `[f] == [f, f]` is an error, and
+                // so is the same with tuples.
+                Pair::Items(left, right) => match (left.split_first(), right.split_first()) {
+                    (Some((left, lefts)), Some((right, rights))) => {
+                        pending.push(Pair::Items(lefts, rights));
+                        pending.push(Pair::Values(left, right));
+                        true
+                    }
+                    (None, None) => true,
+                    _ => false,
+                },
                 Pair::Rests(left, right) => match (left.split(), right.split()) {
                     (Some((left, lefts)), Some((right, rights))) => {
                         pending.push(Pair::Rests(lefts, rights));
@@ -180,13 +225,15 @@ impl fmt::Display for Value {
 /// Something still to be printed.
 enum Piece<'a> {
     Value(&'a Value),
+    /// What is left of a tuple after an item.
+    Items(&'a [Value]),
     /// What is left of a list after an item.
     Rest(&'a List),
 }
 
 /// Writes a value as it looks inside a collection.
 fn write_item(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
-    // A stack of its own, the next piece last, as lists nest without limit.
+    // A stack of its own, the next piece last, as values nest without limit.
     let mut pending = vec![Piece::Value(value)];
     while let Some(piece) = pending.pop() {
         match piece {
@@ -195,6 +242,14 @@ fn write_item(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
                 Value::Str(text) => write_quoted(f, text)?,
                 Value::Bool(boolean) => write!(f, "{boolean}")?,
                 Value::Nil => f.write_str("nil")?,
+                Value::Tuple(tuple) => {
+                    f.write_str("(")?;
+                    // A tuple is never empty.
+                    if let Some((first, others)) = tuple.items.split_first() {
+                        pending.push(Piece::Items(others));
+                        pending.push(Piece::Value(first));
+                    }
+                }
                 Value::List(list) => {
                     f.write_str("[")?;
                     match list.split() {
@@ -208,6 +263,14 @@ fn write_item(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
                 Value::Function(function) => write!(f, "<nailong {}>", function.name)?,
                 Value::Closure(_) => f.write_str("<nailong>")?,
                 Value::Builtin(builtin) => write!(f, "<nailong {}>", builtin.name())?,
+            },
+            Piece::Items(items) => match items.split_first() {
+                Some((first, others)) => {
+                    f.write_str(", ")?;
+                    pending.push(Piece::Items(others));
+                    pending.push(Piece::Value(first));
+                }
+                None => f.write_str(")")?,
             },
             Piece::Rest(list) => match list.split() {
                 Some((head, tail)) => {
@@ -274,6 +337,11 @@ mod tests {
         }))
     }
 
+    fn tuple<const N: usize>(items: [Value; N]) -> Value {
+        let items = items.into();
+        Value::Tuple(Arc::new(Tuple { items }))
+    }
+
     fn list<const N: usize>(items: [Value; N]) -> Value {
         let items = items.into_iter().rev();
         Value::List(items.fold(List::default(), List::prepend))
@@ -324,14 +392,17 @@ mod tests {
             let item = Value::Str(text.clone());
             drop(long(&item, item.clone()));
             drop(deep(item.clone()));
-            // Both ways at once, through closures, each level held twice.
+            // Lists, tuples and closures, one inside another. One level in five
+            // is held twice, so it is shared.
             let function = function();
             let mut chain = item;
             for level in 0..MANY {
-                chain = match level % 3 {
+                chain = match level % 5 {
                     0 => list([chain.clone(), chain]),
                     // Nested as the second item.
                     1 => list([Value::Nil, chain]),
+                    2 => tuple([chain, Value::Nil]),
+                    3 => tuple([Value::Nil, chain]),
                     _ => closure(&function, vec![("a".into(), chain)]),
                 };
             }
@@ -349,6 +420,37 @@ mod tests {
             let deep = deep(Value::Nil).to_string();
             let (open, close) = ("[".repeat(MANY), "]".repeat(MANY));
             assert_eq!(deep, format!("{open}nil{close}"));
+        });
+    }
+
+    #[test]
+    fn long_and_deep_tuples_are_printed_and_compared_on_a_small_stack() {
+        on_a_small_stack(|| {
+            // Nested as the first item, and as the last.
+            let first: fn(Value) -> Value =
+                |bottom| (0..MANY).fold(bottom, |inner, _| tuple([inner, Value::Nil]));
+            let last: fn(Value) -> Value =
+                |bottom| (0..MANY).fold(bottom, |inner, _| tuple([Value::Nil, inner]));
+            let (open, close) = ("(".repeat(MANY), ", nil)".repeat(MANY));
+            assert_eq!(first(Value::Nil).to_string(), format!("{open}nil{close}"));
+            let (open, close) = ("(nil, ".repeat(MANY), ")".repeat(MANY));
+            assert_eq!(last(Value::Nil).to_string(), format!("{open}nil{close}"));
+            for deep in [first, last] {
+                let a = deep(Value::Int(0));
+                assert_eq!(a.equals(&deep(Value::Int(0))), Some(true));
+                assert_eq!(a.equals(&deep(Value::Int(1))), Some(false));
+                let builtin = Value::Builtin(Builtin::Len);
+                assert_eq!(deep(builtin.clone()).equals(&deep(builtin)), None);
+            }
+            // One flat tuple, with the difference at the far end.
+            let long = |end| {
+                let items = std::iter::repeat_n(Value::Nil, MANY).chain([end]).collect();
+                Value::Tuple(Arc::new(Tuple { items }))
+            };
+            let a = long(Value::Int(0));
+            assert_eq!(a.to_string(), format!("({}0)", "nil, ".repeat(MANY)));
+            assert_eq!(a.equals(&long(Value::Int(0))), Some(true));
+            assert_eq!(a.equals(&long(Value::Int(1))), Some(false));
         });
     }
 

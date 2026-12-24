@@ -8,7 +8,7 @@ use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
 use crate::error::{Error, Pos};
 use crate::list::List;
 use crate::scope::Variables;
-use crate::value::{Builtin, Closure, Value};
+use crate::value::{Builtin, Closure, Tuple, Value};
 
 /// A call is refused once this much stack is in use. The stack is measured,
 /// because counting calls isn't enough: a call takes more the deeper in
@@ -79,6 +79,7 @@ impl Interpreter<'_> {
     fn eval(&self, expr: &Expr, variables: &mut Variables) -> Result<Value, Error> {
         match expr {
             Expr::Literal(value) => Ok(value.clone()),
+            Expr::Tuple(items) => self.tuple(items, variables),
             Expr::List { items, rest } => self.list(items, rest, variables),
             Expr::Name(name, pos) => self.read(name, *pos, variables),
             Expr::Closure(function) => Ok(close(function, variables)),
@@ -92,6 +93,11 @@ impl Interpreter<'_> {
             } => self.calls(callee, *pos, arg_lists, variables),
             Expr::If { arms, otherwise } => self.choose(arms, otherwise, variables),
         }
+    }
+
+    fn tuple(&self, items: &[Expr], variables: &mut Variables) -> Result<Value, Error> {
+        let items = self.values(items, variables)?;
+        Ok(Value::Tuple(Arc::new(Tuple { items })))
     }
 
     /// The items and then the rest, worked out left to right.
@@ -223,7 +229,8 @@ impl Interpreter<'_> {
         self.call(function, captured, values, pos)
     }
 
-    /// The arguments of a call, or the items of a list, worked out left to right.
+    /// The arguments of a call, or the items of a list or tuple, worked out left
+    /// to right.
     fn values(&self, args: &[Expr], variables: &mut Variables) -> Result<Vec<Value>, Error> {
         // A loop, not `map` and `collect`, which in a debug build put several
         // more stack frames under every nested call.
@@ -452,6 +459,13 @@ mod tests {
             "nailong f() {{ {open}f(){close} }}
              nailong main() {{ f() }}"
         );
+        // And with a tuple around every level.
+        let open = "false or true and 1 == 1 + 1 * (1, ".repeat(254);
+        let close = ")".repeat(254);
+        let tuples = format!(
+            "nailong f() {{ {open}f(){close} }}
+             nailong main() {{ f() }}"
+        );
         // Recursion that also builds a closure at every level.
         let wrapping = "nailong f(c) { f(nailong() { c }) }
                         nailong main() { f(nil) }";
@@ -460,6 +474,7 @@ mod tests {
             deepest,
             blocks,
             lists,
+            tuples,
             wrapping.into(),
         ];
         for source in sources {
