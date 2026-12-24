@@ -91,3 +91,38 @@ fn rejects_unexpected_error() {
     let actual = run(1, "", "t.nl:1:1: unexpected\n");
     assert!(judge("t.nl", &prints(&[]), &actual).is_err());
 }
+
+#[test]
+fn rejects_panic_with_the_expected_exit_code() {
+    let panic = "thread '<unnamed>' panicked at src/lib.rs:1:1:\n";
+    let succeeded = run(0, "1\n", panic);
+    assert!(judge("t.nl", &prints(&["1"]), &succeeded).is_err());
+    let errored = run(1, "", &format!("t.nl:2:13: division by zero\n{panic}"));
+    let expected = fails(Some((2, 13)), "division by zero");
+    assert!(judge("t.nl", &expected, &errored).is_err());
+}
+
+#[test]
+fn rejects_wrong_message() {
+    let expected = fails(Some((2, 13)), "division by zero");
+    let actual = run(1, "", "t.nl:2:13: integer overflow\n");
+    assert!(judge("t.nl", &expected, &actual).is_err());
+}
+
+#[test]
+fn rejects_success_when_an_error_is_expected() {
+    let expected = fails(Some((2, 13)), "division by zero");
+    let actual = run(0, "", "t.nl:2:13: division by zero\n");
+    assert!(judge("t.nl", &expected, &actual).is_err());
+}
+
+#[test]
+fn rejects_missing_line_before_an_error() {
+    let expected = Expectation {
+        stdout: vec!["1".to_string()],
+        ..fails(Some((2, 13)), "division by zero")
+    };
+    let error = "t.nl:2:13: division by zero\n";
+    assert_eq!(judge("t.nl", &expected, &run(1, "1\n", error)), Ok(()));
+    assert!(judge("t.nl", &expected, &run(1, "", error)).is_err());
+}
