@@ -167,7 +167,7 @@ nailong main() {
 
 **Interfaces:** Consumes `run_nailong` and `progress`. Each test returns early, printing `skipped until progress N`, while progress is too low. Generated files go in `env!("CARGO_TARGET_TMPDIR")`.
 
-- [ ] **Step 1: Write `tests/cli.rs`:**
+- [x] **Step 1: Write `tests/cli.rs`:**
 
 | Test | From progress | Asserts |
 | --- | --- | --- |
@@ -179,7 +179,7 @@ nailong main() {
 | `columns_count_characters` | 1 | `nailong main() { print("é龙" + 1) }` reports `1:29` |
 | `deep_nesting_is_an_error` | 1 | 100,000 `(` gives code 1 and `nested too deeply` |
 
-- [ ] **Step 2: Write `tests/repl.rs`,** all from progress 12, piping input and checking stdout exactly:
+- [x] **Step 2: Write `tests/repl.rs`,** all from progress 12, piping input and checking stdout exactly:
 
 | Test | Input lines | Stdout |
 | --- | --- | --- |
@@ -189,8 +189,8 @@ nailong main() {
 | `continues_open_input` | `(1 +`, `2)` | `3` |
 | `survives_errors` | `1 / 0`, `5` | `5`, with `<repl>:1:3: division by zero` on stderr and exit code 0 |
 
-- [ ] **Step 3: Check the tests really run.** `cargo test` passes with progress 0. With progress temporarily at 12, the tests in both files fail. Set it back to 0.
-- [ ] **Step 4: Commit** `Add command line and REPL tests`.
+- [x] **Step 3: Check the tests really run.** `cargo test` passes with progress 0. With progress temporarily at 12, the tests in both files fail. Set it back to 0.
+- [x] **Step 4: Commit** `Add command line and REPL tests`.
 
 ### Task 5: CI and fuzzing
 
