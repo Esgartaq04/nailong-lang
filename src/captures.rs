@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(crate) struct Names<'a> {
-    /// Parameters and `let`s of this function that can be seen here.
+    /// Parameters, pattern names and `let`s of this function that can be seen here.
     bound: HashSet<&'a str>,
     /// `bound` in the order it grew, so the end of a block can shrink it again.
     order: Vec<&'a str>,

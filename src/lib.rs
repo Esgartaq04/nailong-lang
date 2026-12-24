@@ -38,7 +38,7 @@ pub fn run(program: &Program) -> Result<(), Error> {
 /// means stdin can't be read, not that a Nailong entry failed.
 pub fn repl() -> std::io::Result<()> {
     // One thread for the whole session, with the same stack as `run`.
-    with_stack(interp::STACK_SIZE, repl::session)?
+    with_stack(interp::STACK_SIZE, repl::run)?
 }
 
 fn no_thread(error: std::io::Error) -> Error {

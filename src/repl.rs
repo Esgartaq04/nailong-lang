@@ -13,7 +13,7 @@ use crate::value::Value;
 
 /// Runs entries until the input ends. The thread needs `interp::STACK_SIZE`
 /// bytes of stack.
-pub(crate) fn session() -> io::Result<()> {
+pub(crate) fn run() -> io::Result<()> {
     let mut input = io::stdin().lock();
     // A person wants prompts. A pipe or a file must not get them.
     let prompting = input.is_terminal();
@@ -51,9 +51,9 @@ pub(crate) fn session() -> io::Result<()> {
         match parse(&entry) {
             // Unfinished: read another line.
             Err(error) if error.input_ended() => continue,
-            parsed => {
-                let outcome = parsed.and_then(|parsed| match parsed {
-                    Some(parsed) => session.enter(parsed).and_then(|value| show(&value)),
+            result => {
+                let outcome = result.and_then(|maybe_entry| match maybe_entry {
+                    Some(new_entry) => session.enter(new_entry).and_then(|value| show(&value)),
                     None => Ok(()),
                 });
                 if let Err(error) = outcome {

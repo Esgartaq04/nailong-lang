@@ -35,7 +35,14 @@ fn run_file(path: &Path) -> ExitCode {
             return fail(USAGE_ERROR, message);
         }
     };
-    match nailong::parse(&source).and_then(|program| nailong::run(&program)) {
+    match nailong::parse(&source).and_then(|program| {
+        let result = nailong::run(&program);
+        // Never dropped, as the process is about to end. Dropping a deeply nested
+        // tree takes about 700 KB of stack in a debug build, and an MSVC main
+        // thread has only 1 MB.
+        std::mem::forget(program);
+        result
+    }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(NAILONG_ERROR, format!("{}:{error}", path.display())),
     }

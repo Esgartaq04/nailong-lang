@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -120,7 +120,7 @@ fn collect(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
 
 /// Runs the `nailong` binary from the crate root. `Err` if it can't run or takes too long.
 pub fn run_nailong(args: &[&str], stdin: &str) -> Result<RunResult, String> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nailong"))
+    let child = Command::new(env!("CARGO_BIN_EXE_nailong"))
         .args(args)
         .current_dir(ROOT)
         .stdin(Stdio::piped())
@@ -128,14 +128,19 @@ pub fn run_nailong(args: &[&str], stdin: &str) -> Result<RunResult, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start nailong: {e}"))?;
+    finish(child, stdin.as_bytes())
+}
 
+/// Writes `stdin` to a started `nailong` and waits for it. An output pipe the
+/// caller took reads as empty. `Err` if it takes too long.
+pub fn finish(mut child: Child, stdin: &[u8]) -> Result<RunResult, String> {
     let mut input = child.stdin.take().expect("stdin is piped");
-    let text = stdin.to_string();
+    let bytes = stdin.to_vec();
     // Its own thread, so a program that never reads can't block the time limit.
     // The write fails if the program exits first, which is fine.
-    thread::spawn(move || input.write_all(text.as_bytes()));
-    let stdout = collect(child.stdout.take().expect("stdout is piped"));
-    let stderr = collect(child.stderr.take().expect("stderr is piped"));
+    thread::spawn(move || input.write_all(&bytes));
+    let stdout = child.stdout.take().map(collect);
+    let stderr = child.stderr.take().map(collect);
 
     let start = Instant::now();
     let status = loop {
@@ -156,8 +161,8 @@ pub fn run_nailong(args: &[&str], stdin: &str) -> Result<RunResult, String> {
 
     Ok(RunResult {
         code: status.code(),
-        stdout: stdout.join().expect("stdout reader panicked"),
-        stderr: stderr.join().expect("stderr reader panicked"),
+        stdout: stdout.map_or_else(String::new, |t| t.join().expect("stdout reader panicked")),
+        stderr: stderr.map_or_else(String::new, |t| t.join().expect("stderr reader panicked")),
     })
 }
 

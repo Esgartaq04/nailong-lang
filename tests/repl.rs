@@ -2,10 +2,9 @@
 
 mod common;
 
-use std::io::Write;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 
-use common::{RunResult, run_nailong, skipped_until};
+use common::{RunResult, finish, run_nailong, skipped_until};
 
 /// Feeds the lines to `nailong` and checks what it prints and that it exits with 0.
 fn session(lines: &[&str], stdout: &str) -> RunResult {
@@ -47,13 +46,6 @@ fn start() -> Child {
         .stderr(Stdio::piped())
         .spawn()
         .expect("nailong starts")
-}
-
-fn finish(mut child: Child, input: &[u8]) -> Output {
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    stdin.write_all(input).expect("nailong reads its input");
-    drop(stdin);
-    child.wait_with_output().expect("nailong ends")
 }
 
 #[test]
@@ -408,13 +400,10 @@ fn survives_invalid_utf8() {
         return;
     }
     let input = b"let x = 1\n\"\xFF\"\nx\n(x,\n  \xFF)\nx\n";
-    let output = finish(start(), input);
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n1\n");
-    assert_errors(
-        &String::from_utf8_lossy(&output.stderr),
-        &[("1:2", "UTF-8"), ("2:3", "UTF-8")],
-    );
+    let actual = finish(start(), input).unwrap();
+    assert_eq!(actual.code, Some(0));
+    assert_eq!(actual.stdout, "1\n1\n");
+    assert_errors(&actual.stderr, &[("1:2", "UTF-8"), ("2:3", "UTF-8")]);
 }
 
 #[test]
@@ -474,10 +463,10 @@ fn closed_output_does_not_panic() {
     }
     let mut child = start();
     drop(child.stdout.take());
-    let output = finish(child, b"1\nprint(2)\n3 / 0\n");
-    assert_eq!(output.status.code(), Some(0));
+    let actual = finish(child, b"1\nprint(2)\n3 / 0\n").unwrap();
+    assert_eq!(actual.code, Some(0));
     assert_errors(
-        &String::from_utf8_lossy(&output.stderr),
+        &actual.stderr,
         &[
             ("1:1", "cannot print"),
             ("1:1", "cannot print"),
@@ -487,9 +476,9 @@ fn closed_output_does_not_panic() {
 
     let mut child = start();
     drop(child.stderr.take());
-    let output = finish(child, b"1 / 0\n5\n");
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n");
+    let actual = finish(child, b"1 / 0\n5\n").unwrap();
+    assert_eq!(actual.code, Some(0));
+    assert_eq!(actual.stdout, "5\n");
 }
 
 #[test]

@@ -109,6 +109,33 @@ fn columns_count_characters() {
     );
 }
 
+// The tree is built and then left on the main thread, which has only 1 MB of
+// stack on Windows with MSVC. Dropping these shapes there would take most of it.
+#[test]
+fn deepest_trees_do_not_overflow_the_main_thread() {
+    if skipped_until(11) {
+        return;
+    }
+    // Each repetition is one level of nesting, and the innermost `1` is the last
+    // of the parser's 256.
+    let functions: String = ["if true { ", "match 1 { _ -> ", "nailong() { "]
+        .iter()
+        .enumerate()
+        .map(|(i, open)| {
+            let open = format!("true or true and 1 == 1 + 1 * {open}").repeat(255);
+            let close = " }()".repeat(255);
+            format!("nailong unused{i}() {{ {open}1{close} }}\n")
+        })
+        .collect();
+    let path = source_file(
+        "deepest_trees",
+        format!("{functions}nailong main() {{ }}").as_bytes(),
+    );
+    let actual = run_nailong(&["run", &path], "").unwrap();
+    assert_eq!(actual.code, Some(0), "stderr {:?}", actual.stderr);
+    assert_eq!(actual.stderr, "");
+}
+
 #[test]
 fn deep_nesting_is_an_error() {
     if skipped_until(1) {
