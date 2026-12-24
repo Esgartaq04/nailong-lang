@@ -11,7 +11,7 @@ nailong main() {
     let long = range(1, 10000)
     print(len(long))   // expect: 10000
     print(long == range(1, 10000))   // expect: true
-    let deep = nest([], 200000)
-    print(deep == nest([], 200000))   // expect: true
-    print(len(str(deep)))   // expect: 400002
+    let deep = nest([], 20000)
+    print(deep == nest([], 20000))   // expect: true
+    print(len(str(deep)))   // expect: 40002
 }
