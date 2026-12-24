@@ -40,6 +40,10 @@ pub(crate) enum TokenKind {
     Star,
     Slash,
     Percent,
+    /// `%{`, which opens a map.
+    PercentBrace,
+    /// `=>`
+    FatArrow,
     Equals,
     EqualEqual,
     BangEqual,
@@ -71,6 +75,7 @@ impl TokenKind {
                 | Slash
                 | Percent
                 | Equals
+                | FatArrow
                 | EqualEqual
                 | BangEqual
                 | Less
@@ -103,7 +108,8 @@ pub(crate) struct Lexer<'a> {
     rest: &'a str,
     /// Where `rest` starts.
     pos: Pos,
-    /// The brackets still open. The innermost decides whether newlines count.
+    /// The brackets still open, `%` standing for `%{`. The innermost decides
+    /// whether newlines count.
     brackets: Vec<char>,
     /// False where a newline would be ignored, as at the start of the file.
     newline_counts: bool,
@@ -177,7 +183,7 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 '\n' => {
-                    let enclosed = matches!(self.brackets.last(), Some('(' | '['));
+                    let enclosed = matches!(self.brackets.last(), Some('(' | '[' | '%'));
                     if !self.newline_counts || enclosed {
                         continue;
                     }
@@ -214,7 +220,12 @@ impl<'a> Lexer<'a> {
                 '-' => TokenKind::Minus,
                 '*' => TokenKind::Star,
                 '/' => TokenKind::Slash,
+                '%' if self.eat('{') => {
+                    self.brackets.push(c);
+                    TokenKind::PercentBrace
+                }
                 '%' => TokenKind::Percent,
+                '=' if self.eat('>') => TokenKind::FatArrow,
                 '=' if self.eat('=') => TokenKind::EqualEqual,
                 '=' => TokenKind::Equals,
                 '!' if self.eat('=') => TokenKind::BangEqual,
@@ -321,6 +332,14 @@ mod tests {
         assert_eq!(newlines("[{a\nb}\n]"), 1);
         assert_eq!(newlines("({a\nb})"), 1);
         assert_eq!(newlines("({(a\nb)\n})"), 1);
+        assert_eq!(newlines("%{\na\n=>\nb\n}"), 0);
+        assert_eq!(newlines("a =>\nb"), 0);
+        assert_eq!(newlines("{%{a => {b\nc}\n}}"), 1);
+        // The map's `}` closes only the map.
+        assert_eq!(newlines("{%{}\nb}"), 1);
+        assert_eq!(newlines("(%{}\nb)"), 0);
+        // A `-` after it is binary, so the line carries on.
+        assert_eq!(newlines("{%{} -\nb}"), 0);
         assert_eq!(newlines("\n\na\n\n// comment\n\nb +\nc"), 1);
     }
 }

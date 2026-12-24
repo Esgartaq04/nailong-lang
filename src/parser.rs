@@ -238,7 +238,7 @@ impl<'a> Parser<'a> {
             TokenKind::If => self.if_expr()?,
             TokenKind::LeftParen => {
                 self.advance()?;
-                let items = self.items(TokenKind::RightParen)?;
+                let items = self.items(TokenKind::RightParen, Self::expr)?;
                 // `()` is an error, at the `)`.
                 if items.is_empty() {
                     return Err(self.unexpected());
@@ -251,6 +251,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::LeftBracket => self.list()?,
+            TokenKind::PercentBrace => self.map()?,
             TokenKind::Name => {
                 let name = self.advance()?.text;
                 self.names.read(name);
@@ -325,7 +326,7 @@ impl<'a> Parser<'a> {
     /// The parenthesised arguments of a call.
     fn args(&mut self) -> Result<Vec<Expr>, Error> {
         self.expect(TokenKind::LeftParen)?;
-        let args = self.items(TokenKind::RightParen)?;
+        let args = self.items(TokenKind::RightParen, Self::expr)?;
         self.expect(TokenKind::RightParen)?;
         Ok(args)
     }
@@ -333,7 +334,7 @@ impl<'a> Parser<'a> {
     /// `[items]` or `[items | rest]`.
     fn list(&mut self) -> Result<Expr, Error> {
         self.expect(TokenKind::LeftBracket)?;
-        let items = self.items(TokenKind::RightBracket)?;
+        let items = self.items(TokenKind::RightBracket, Self::expr)?;
         let mut rest = None;
         if self.token.kind == TokenKind::Bar {
             let pos = self.advance()?.pos;
@@ -343,12 +344,32 @@ impl<'a> Parser<'a> {
         Ok(Expr::List { items, rest })
     }
 
-    /// Expressions with commas between them, up to `close` or whatever else
+    /// `%{key => value, ..}`.
+    fn map(&mut self) -> Result<Expr, Error> {
+        self.expect(TokenKind::PercentBrace)?;
+        let entries = self.items(TokenKind::RightBrace, Self::entry)?;
+        self.expect(TokenKind::RightBrace)?;
+        Ok(Expr::Map(entries))
+    }
+
+    /// `key => value`, with where the key starts.
+    fn entry(&mut self) -> Result<(Pos, Expr, Expr), Error> {
+        let pos = self.token.pos;
+        let key = self.expr()?;
+        self.expect(TokenKind::FatArrow)?;
+        Ok((pos, key, self.expr()?))
+    }
+
+    /// What `item` reads, with commas between, up to `close` or whatever else
     /// follows the last one.
-    fn items(&mut self, close: TokenKind) -> Result<Vec<Expr>, Error> {
+    fn items<T>(
+        &mut self,
+        close: TokenKind,
+        item: fn(&mut Self) -> Result<T, Error>,
+    ) -> Result<Vec<T>, Error> {
         let mut items = Vec::new();
         while self.token.kind != close {
-            items.push(self.expr()?);
+            items.push(item(self)?);
             if self.token.kind != TokenKind::Comma {
                 break;
             }
@@ -382,7 +403,7 @@ mod tests {
     }
 
     /// Each way of nesting one expression in another: (opening, closing).
-    const NESTING: [(&str, &str); 22] = [
+    const NESTING: [(&str, &str); 27] = [
         ("(", ")"),
         ("-", ""),
         ("not ", ""),
@@ -411,6 +432,12 @@ mod tests {
         ("(", ", 1)"),
         ("(1, ", ")"),
         ("true or true and 1 == 1 + 1 * (1, ", ")"),
+        // Maps: a key, a value, a later key, and the most stack per level.
+        ("%{", " => 1}"),
+        ("%{1 => ", "}"),
+        ("%{1 => 2, ", " => 1}"),
+        ("true or true and 1 == 1 + 1 * %{", " => 1}"),
+        ("true or true and 1 == 1 + 1 * %{1 => ", "}"),
     ];
 
     fn nested(open: &str, close: &str, levels: usize) -> String {
@@ -462,6 +489,8 @@ mod tests {
         let items = "1, ".repeat(100_000);
         assert_eq!(parse_line(format!("[{items}1 | []]")), Ok(()));
         assert_eq!(parse_line(format!("({items}1)")), Ok(()));
+        let entries = "1 => 2, ".repeat(100_000);
+        assert_eq!(parse_line(format!("%{{{entries}1 => 2}}")), Ok(()));
         let calls = "()".repeat(100_000);
         assert_eq!(parse_line(format!("f{calls}")), Ok(()));
         let arms = "if false { } else ".repeat(100_000);

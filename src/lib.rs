@@ -6,6 +6,7 @@ mod error;
 mod interp;
 mod lexer;
 mod list;
+mod map;
 mod parser;
 mod scope;
 mod value;

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
 use crate::error::{Error, Pos};
 use crate::list::List;
+use crate::map::{Key, Map};
 use crate::scope::Variables;
 use crate::value::{Builtin, Closure, Tuple, Value};
 
@@ -15,7 +16,7 @@ use crate::value::{Builtin, Closure, Tuple, Value};
 /// expressions it sits, and a debug build takes about 2.5 times a release one.
 /// In a debug build a call takes about 6 KB from inside one `if`, or 17 KB from
 /// inside two `if`s and some operators and arguments, so this is room for
-/// 24,000 of those.
+/// about 23,700 of those.
 const STACK_LIMIT: usize = 384 * 1024 * 1024;
 /// What the last call allowed may still use. The parser limits how deep one
 /// function body nests, which keeps that to about 3 MB.
@@ -81,6 +82,7 @@ impl Interpreter<'_> {
             Expr::Literal(value) => Ok(value.clone()),
             Expr::Tuple(items) => self.tuple(items, variables),
             Expr::List { items, rest } => self.list(items, rest, variables),
+            Expr::Map(entries) => self.map(entries, variables),
             Expr::Name(name, pos) => self.read(name, *pos, variables),
             Expr::Closure(function) => Ok(close(function, variables)),
             Expr::Negate(pos, operand) => self.negate(*pos, operand, variables),
@@ -117,6 +119,21 @@ impl Interpreter<'_> {
         };
         let items = items.into_iter().rev();
         Ok(Value::List(items.fold(rest, List::prepend)))
+    }
+
+    /// Key, then value, entry by entry. A repeated key keeps the last value.
+    fn map(
+        &self,
+        entries: &[(Pos, Expr, Expr)],
+        variables: &mut Variables,
+    ) -> Result<Value, Error> {
+        let mut map = Map::default();
+        for (pos, key, value) in entries {
+            // Refused before the value runs.
+            let key = map_key(self.eval(key, variables)?, *pos)?;
+            map.entries.insert(key, self.eval(value, variables)?);
+        }
+        Ok(Value::Map(Arc::new(map)))
     }
 
     fn negate(&self, pos: Pos, operand: &Expr, variables: &mut Variables) -> Result<Value, Error> {
@@ -361,18 +378,19 @@ fn wrong_count(expected: usize, got: usize, pos: Pos) -> Error {
 }
 
 fn call_builtin(builtin: Builtin, args: &[Value], pos: Pos) -> Result<Value, Error> {
-    // Each takes one argument.
-    let [value] = args else {
-        return Err(wrong_count(1, args.len(), pos));
-    };
     match builtin {
-        Builtin::Str => Ok(Value::Str(value.to_string().into())),
+        Builtin::Str => {
+            let [value] = exactly(args, pos)?;
+            Ok(Value::Str(value.to_string().into()))
+        }
         Builtin::Len => {
+            let [value] = exactly(args, pos)?;
             let len = match value {
                 Value::Str(text) => text.chars().count(),
                 Value::List(list) => list.len(),
+                Value::Map(map) => map.entries.len(),
                 _ => {
-                    let message = "type error: `len` needs a string or a list";
+                    let message = "type error: `len` needs a string, a list or a map";
                     return Err(Error::new(pos, message));
                 }
             };
@@ -380,12 +398,41 @@ fn call_builtin(builtin: Builtin, args: &[Value], pos: Pos) -> Result<Value, Err
             Ok(Value::Int(len as i64))
         }
         Builtin::Print => {
+            let [value] = exactly(args, pos)?;
             // Not `println!`, which panics if stdout is closed.
             writeln!(std::io::stdout(), "{value}")
                 .map_err(|e| Error::new(pos, format!("cannot print: {e}")))?;
             Ok(Value::Nil)
         }
+        Builtin::Get => {
+            let [map, key] = exactly(args, pos)?;
+            let Value::Map(map) = map else {
+                return Err(Error::new(pos, "type error: `get` needs a map"));
+            };
+            let key = map_key(key.clone(), pos)?;
+            Ok(map.entries.get(&key).cloned().unwrap_or(Value::Nil))
+        }
+        Builtin::Put => {
+            let [map, key, value] = exactly(args, pos)?;
+            let Value::Map(map) = map else {
+                return Err(Error::new(pos, "type error: `put` needs a map"));
+            };
+            let key = map_key(key.clone(), pos)?;
+            // A copy of the entries, not of what they hold. The old map stays.
+            let mut map = Map::clone(map);
+            map.entries.insert(key, value.clone());
+            Ok(Value::Map(Arc::new(map)))
+        }
     }
+}
+
+/// The arguments of a built-in that takes `N`.
+fn exactly<const N: usize>(args: &[Value], pos: Pos) -> Result<&[Value; N], Error> {
+    args.try_into().map_err(|_| wrong_count(N, args.len(), pos))
+}
+
+fn map_key(value: Value, pos: Pos) -> Result<Key, Error> {
+    Key::new(value).ok_or_else(|| Error::new(pos, "type error: a map key can't hold a function"))
 }
 
 #[cfg(test)]
@@ -466,6 +513,19 @@ mod tests {
             "nailong f() {{ {open}f(){close} }}
              nailong main() {{ f() }}"
         );
+        // And with a map around every level, as a value and as a key.
+        let open = "false or true and 1 == 1 + 1 * %{1 => ".repeat(254);
+        let close = "}".repeat(254);
+        let values = format!(
+            "nailong f() {{ {open}f(){close} }}
+             nailong main() {{ f() }}"
+        );
+        let open = "false or true and 1 == 1 + 1 * %{".repeat(254);
+        let close = " => 1}".repeat(254);
+        let keys = format!(
+            "nailong f() {{ {open}f(){close} }}
+             nailong main() {{ f() }}"
+        );
         // Recursion that also builds a closure at every level.
         let wrapping = "nailong f(c) { f(nailong() { c }) }
                         nailong main() { f(nil) }";
@@ -475,6 +535,8 @@ mod tests {
             blocks,
             lists,
             tuples,
+            values,
+            keys,
             wrapping.into(),
         ];
         for source in sources {

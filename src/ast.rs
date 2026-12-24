@@ -46,6 +46,8 @@ pub(crate) enum Expr {
         /// The list the items go in front of, and where the `|` is.
         rest: Option<(Pos, Box<Expr>)>,
     },
+    /// `%{key => value, ..}`, each entry with where its key starts.
+    Map(Vec<(Pos, Expr, Expr)>),
     /// Reading a variable.
     Name(String, Pos),
     /// `nailong(..) { .. }`.

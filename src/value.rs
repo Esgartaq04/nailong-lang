@@ -1,8 +1,11 @@
+use std::cmp::Ordering;
+use std::collections::btree_map;
 use std::fmt::{self, Write};
 use std::sync::Arc;
 
 use crate::ast::Function;
 use crate::list::List;
+use crate::map::{Key, Map};
 
 #[derive(Debug, Clone)]
 pub(crate) enum Value {
@@ -13,6 +16,8 @@ pub(crate) enum Value {
     Nil,
     Tuple(Arc<Tuple>),
     List(List),
+    /// Behind an `Arc`, so that cloning a map copies no entries.
+    Map(Arc<Map>),
     /// A top-level function.
     Function(Arc<Function>),
     /// A function made inside other code.
@@ -73,7 +78,7 @@ pub(crate) fn defer(value: Value, pending: &mut Vec<Value>) {
     // No `_` arm, here or in `free`: a new kind of value has to be placed.
     match &value {
         Value::List(list) if list.len() == 0 => {}
-        Value::Closure(_) | Value::Tuple(_) | Value::List(_) => pending.push(value),
+        Value::Closure(_) | Value::Tuple(_) | Value::List(_) | Value::Map(_) => pending.push(value),
         Value::Int(_)
         | Value::Str(_)
         | Value::Bool(_)
@@ -102,6 +107,11 @@ pub(crate) fn free(mut pending: Vec<Value>) {
                 }
             }
             Value::List(list) => list.take_apart(&mut pending),
+            Value::Map(map) => {
+                if let Some(mut map) = Arc::into_inner(map) {
+                    map.take_values(&mut pending);
+                }
+            }
             Value::Int(_)
             | Value::Str(_)
             | Value::Bool(_)
@@ -118,6 +128,8 @@ pub(crate) enum Builtin {
     Print,
     Str,
     Len,
+    Get,
+    Put,
 }
 
 impl Builtin {
@@ -126,6 +138,8 @@ impl Builtin {
             "print" => Some(Builtin::Print),
             "str" => Some(Builtin::Str),
             "len" => Some(Builtin::Len),
+            "get" => Some(Builtin::Get),
+            "put" => Some(Builtin::Put),
             _ => None,
         }
     }
@@ -135,9 +149,14 @@ impl Builtin {
             Builtin::Print => "print",
             Builtin::Str => "str",
             Builtin::Len => "len",
+            Builtin::Get => "get",
+            Builtin::Put => "put",
         }
     }
 }
+
+/// What is left of a map, in key order.
+type Entries<'a> = btree_map::Iter<'a, Key, Value>;
 
 /// Two things still to be compared.
 enum Pair<'a> {
@@ -146,68 +165,118 @@ enum Pair<'a> {
     Items(&'a [Value], &'a [Value]),
     /// What is left of two lists.
     Rests(&'a List, &'a List),
+    /// What is left of two maps.
+    Entries(Entries<'a>, Entries<'a>),
 }
 
 impl Value {
     /// What `==` says, or `None` if it comes to two functions, which can't be
-    /// compared. Items are compared from the left, up to the first difference.
+    /// compared.
     pub fn equals(&self, other: &Value) -> Option<bool> {
+        self.compare(other, true).map(Ordering::is_eq)
+    }
+
+    /// Walks two values side by side, from the left, up to the first
+    /// difference, and says which comes first in the order of map keys. `None`
+    /// is for reaching two functions.
+    ///
+    /// `==` and the key order are this one walk, so that they can't disagree
+    /// about what is equal. They differ only in `keys_first`: for `==`, maps
+    /// with different keys are unequal before any of their values are looked at,
+    /// while the key order goes entry by entry.
+    pub fn compare(&self, other: &Value, keys_first: bool) -> Option<Ordering> {
         use Value::*;
         // A stack of its own, the next pair last, as values nest without limit.
         let mut pending = vec![Pair::Values(self, other)];
         while let Some(pair) = pending.pop() {
-            let same = match pair {
+            let order = match pair {
                 Pair::Values(left, right) => match (left, right) {
                     (
                         Function(_) | Closure(_) | Builtin(_),
                         Function(_) | Closure(_) | Builtin(_),
                     ) => return None,
-                    (Int(left), Int(right)) => left == right,
-                    (Str(left), Str(right)) => left == right,
-                    (Bool(left), Bool(right)) => left == right,
-                    (Nil, Nil) => true,
+                    (Int(left), Int(right)) => left.cmp(right),
+                    // By bytes.
+                    (Str(left), Str(right)) => left.cmp(right),
+                    (Bool(left), Bool(right)) => left.cmp(right),
+                    (Nil, Nil) => Ordering::Equal,
                     (Tuple(left), Tuple(right)) => {
                         pending.push(Pair::Items(&left.items, &right.items));
-                        true
+                        Ordering::Equal
                     }
                     (List(left), List(right)) => {
                         pending.push(Pair::Rests(left, right));
-                        true
+                        Ordering::Equal
                     }
-                    // Values of different types are unequal. The left kinds are
-                    // all named, so that a new one can't end up here unnoticed.
+                    (Map(left), Map(right)) => {
+                        pending.push(Pair::Entries(left.entries.iter(), right.entries.iter()));
+                        if keys_first {
+                            left.entries.keys().cmp(right.entries.keys())
+                        } else {
+                            Ordering::Equal
+                        }
+                    }
+                    // Values of different types. The left kinds are all named,
+                    // so that a new one can't end up here unnoticed.
                     (
-                        Int(_) | Str(_) | Bool(_) | Nil | Tuple(_) | List(_) | Function(_)
+                        Int(_) | Str(_) | Bool(_) | Nil | Tuple(_) | List(_) | Map(_) | Function(_)
                         | Closure(_) | Builtin(_),
                         _,
-                    ) => false,
+                    ) => left.rank().cmp(&right.rank()),
                 },
                 // Lengths aren't compared first: `[f] == [f, f]` is an error, and
-                // so is the same with tuples.
+                // so is the same with tuples. When one side runs out, it is the
+                // shorter one and comes first.
                 Pair::Items(left, right) => match (left.split_first(), right.split_first()) {
                     (Some((left, lefts)), Some((right, rights))) => {
                         pending.push(Pair::Items(lefts, rights));
                         pending.push(Pair::Values(left, right));
-                        true
+                        Ordering::Equal
                     }
-                    (None, None) => true,
-                    _ => false,
+                    (left, right) => left.is_some().cmp(&right.is_some()),
                 },
                 Pair::Rests(left, right) => match (left.split(), right.split()) {
                     (Some((left, lefts)), Some((right, rights))) => {
                         pending.push(Pair::Rests(lefts, rights));
                         pending.push(Pair::Values(left, right));
-                        true
+                        Ordering::Equal
                     }
-                    (None, None) => true,
-                    _ => false,
+                    (left, right) => left.is_some().cmp(&right.is_some()),
+                },
+                Pair::Entries(mut lefts, mut rights) => match (lefts.next(), rights.next()) {
+                    (Some((left_key, left)), Some((right_key, right))) => {
+                        pending.push(Pair::Entries(lefts, rights));
+                        pending.push(Pair::Values(left, right));
+                        // With `keys_first` they are known to be equal.
+                        if !keys_first {
+                            pending.push(Pair::Values(left_key.value(), right_key.value()));
+                        }
+                        Ordering::Equal
+                    }
+                    (left, right) => left.is_some().cmp(&right.is_some()),
                 },
             };
-            if !same {
-                return Some(false);
+            if order.is_ne() {
+                return Some(order);
             }
         }
-        Some(true)
+        Some(Ordering::Equal)
+    }
+
+    /// Where its type comes in the order of map keys.
+    fn rank(&self) -> u8 {
+        match self {
+            Value::Nil => 0,
+            Value::Bool(_) => 1,
+            Value::Int(_) => 2,
+            // 3 is where atoms go.
+            Value::Str(_) => 4,
+            Value::Tuple(_) => 5,
+            Value::List(_) => 6,
+            Value::Map(_) => 7,
+            // Never in a key.
+            Value::Function(_) | Value::Closure(_) | Value::Builtin(_) => 8,
+        }
     }
 }
 
@@ -229,6 +298,10 @@ enum Piece<'a> {
     Items(&'a [Value]),
     /// What is left of a list after an item.
     Rest(&'a List),
+    /// The value of a map entry, after its key.
+    Arrow(&'a Value),
+    /// What is left of a map after an entry.
+    Entries(Entries<'a>),
 }
 
 /// Writes a value as it looks inside a collection.
@@ -260,6 +333,18 @@ fn write_item(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
                         None => f.write_str("]")?,
                     }
                 }
+                Value::Map(map) => {
+                    f.write_str("%{")?;
+                    let mut entries = map.entries.iter();
+                    match entries.next() {
+                        Some((key, value)) => {
+                            pending.push(Piece::Entries(entries));
+                            pending.push(Piece::Arrow(value));
+                            pending.push(Piece::Value(key.value()));
+                        }
+                        None => f.write_str("}")?,
+                    }
+                }
                 Value::Function(function) => write!(f, "<nailong {}>", function.name)?,
                 Value::Closure(_) => f.write_str("<nailong>")?,
                 Value::Builtin(builtin) => write!(f, "<nailong {}>", builtin.name())?,
@@ -279,6 +364,19 @@ fn write_item(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
                     pending.push(Piece::Value(head));
                 }
                 None => f.write_str("]")?,
+            },
+            Piece::Arrow(value) => {
+                f.write_str(" => ")?;
+                pending.push(Piece::Value(value));
+            }
+            Piece::Entries(mut entries) => match entries.next() {
+                Some((key, value)) => {
+                    f.write_str(", ")?;
+                    pending.push(Piece::Entries(entries));
+                    pending.push(Piece::Arrow(value));
+                    pending.push(Piece::Value(key.value()));
+                }
+                None => f.write_str("}")?,
             },
         }
     }
@@ -347,6 +445,23 @@ mod tests {
         Value::List(items.fold(List::default(), List::prepend))
     }
 
+    fn map<const N: usize>(entries: [(Value, Value); N]) -> Value {
+        let entries = entries.map(|(key, value)| (Key::new(key).expect("no function"), value));
+        Value::Map(Arc::new(Map {
+            entries: entries.into(),
+        }))
+    }
+
+    /// Fewer than `MANY`, as a map takes more memory, and still far more levels
+    /// than a small stack could follow one call each.
+    const MANY_MAPS: usize = MANY / 10;
+
+    /// Maps one inside another, as the value and as the key.
+    const AS_VALUE: fn(Value) -> Value =
+        |bottom| (0..MANY_MAPS).fold(bottom, |inner, _| map([(Value::Nil, inner)]));
+    const AS_KEY: fn(Value) -> Value =
+        |bottom| (0..MANY_MAPS).fold(bottom, |inner, _| map([(inner, Value::Nil)]));
+
     /// `MANY` items, each a clone of `item`, in front of `[last]`.
     fn long(item: &Value, last: Value) -> Value {
         let mut chain = List::default().prepend(last);
@@ -386,24 +501,40 @@ mod tests {
     }
 
     #[test]
-    fn long_and_deep_lists_are_freed_on_a_small_stack() {
+    fn long_and_deep_values_are_freed_on_a_small_stack() {
         on_a_small_stack(|| {
             let text: Arc<str> = "x".into();
             let item = Value::Str(text.clone());
             drop(long(&item, item.clone()));
             drop(deep(item.clone()));
-            // Lists, tuples and closures, one inside another. One level in five
-            // is held twice, so it is shared.
+            // Maps and nothing else, which `free` reaches only from the outer
+            // map's own `drop`.
+            drop(AS_VALUE(item.clone()));
+            drop(AS_KEY(item.clone()));
+            // Lists, tuples, closures and maps, one inside another. One level in
+            // six is held twice, so it is shared.
             let function = function();
-            let mut chain = item;
+            let mut chain = item.clone();
             for level in 0..MANY {
-                chain = match level % 5 {
+                chain = match level % 6 {
                     0 => list([chain.clone(), chain]),
                     // Nested as the second item.
                     1 => list([Value::Nil, chain]),
                     2 => tuple([chain, Value::Nil]),
                     3 => tuple([Value::Nil, chain]),
+                    4 => map([(Value::Nil, chain)]),
                     _ => closure(&function, vec![("a".into(), chain)]),
+                };
+            }
+            drop(chain);
+            // As keys, where no closure can be.
+            let mut chain = item;
+            for level in 0..MANY_MAPS {
+                chain = match level % 4 {
+                    0 => map([(chain, Value::Nil)]),
+                    1 => list([chain]),
+                    2 => tuple([chain, Value::Nil]),
+                    _ => map([(Value::Nil, chain.clone()), (chain, Value::Nil)]),
                 };
             }
             drop(chain);
@@ -451,6 +582,50 @@ mod tests {
             assert_eq!(a.to_string(), format!("({}0)", "nil, ".repeat(MANY)));
             assert_eq!(a.equals(&long(Value::Int(0))), Some(true));
             assert_eq!(a.equals(&long(Value::Int(1))), Some(false));
+        });
+    }
+
+    #[test]
+    fn deep_maps_are_printed_compared_and_ordered_on_a_small_stack() {
+        on_a_small_stack(|| {
+            let (zero, one) = (|| Value::Int(0), || Value::Int(1));
+            let (open, close) = ("%{nil => ".repeat(MANY_MAPS), "}".repeat(MANY_MAPS));
+            assert_eq!(AS_VALUE(zero()).to_string(), format!("{open}0{close}"));
+            let (open, close) = ("%{".repeat(MANY_MAPS), " => nil}".repeat(MANY_MAPS));
+            assert_eq!(AS_KEY(zero()).to_string(), format!("{open}0{close}"));
+            for deep in [AS_VALUE, AS_KEY] {
+                let a = deep(zero());
+                assert_eq!(a.equals(&deep(zero())), Some(true));
+                assert_eq!(a.equals(&deep(one())), Some(false));
+                // Two keys that differ only at the bottom, so `BTreeMap` has
+                // to order them to tell them apart.
+                let both = map([(deep(one()), one()), (a, zero())]);
+                let Value::Map(both) = both else {
+                    panic!("a map");
+                };
+                let key = Key::new(deep(one())).expect("no function");
+                assert_eq!(both.entries.len(), 2);
+                assert_eq!(
+                    both.entries.get(&key).map(|v| v.to_string()),
+                    Some("1".into())
+                );
+            }
+            // A function as a value is found by `==` however deep it is.
+            let builtin = || Value::Builtin(Builtin::Len);
+            assert_eq!(AS_VALUE(builtin()).equals(&AS_VALUE(builtin())), None);
+        });
+    }
+
+    #[test]
+    fn a_function_is_found_however_deep_a_key_holds_it() {
+        on_a_small_stack(|| {
+            let builtin = || Value::Builtin(Builtin::Len);
+            assert!(Key::new(AS_VALUE(builtin())).is_none());
+            assert!(Key::new(AS_VALUE(Value::Nil)).is_some());
+            assert!(Key::new(deep(builtin())).is_none());
+            assert!(Key::new(long(&Value::Nil, builtin())).is_none());
+            let tuples = (0..MANY).fold(builtin(), |inner, _| tuple([Value::Nil, inner]));
+            assert!(Key::new(tuples).is_none());
         });
     }
 
