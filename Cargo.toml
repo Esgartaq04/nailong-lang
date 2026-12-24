@@ -1,0 +1,8 @@
+[package]
+name = "nailong"
+version = "0.1.0"
+edition = "2024"
+
+[[test]]
+name = "runner"
+harness = false
