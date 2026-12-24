@@ -15,10 +15,14 @@ pub struct Program {
 
 #[derive(Debug)]
 pub(crate) struct Function {
-    /// What the function prints as.
+    /// What a top-level function prints as. Empty for a closure.
     pub name: String,
+    /// Where the name is, or a closure's `nailong`.
     pub name_pos: Pos,
     pub params: Vec<String>,
+    /// The names the body, or a closure inside it, may read from outside. A
+    /// closure keeps those that are variables when it is made.
+    pub captures: Vec<Arc<str>>,
     pub body: Vec<Line>,
 }
 
@@ -36,6 +40,8 @@ pub(crate) enum Expr {
     Literal(Value),
     /// Reading a variable.
     Name(String, Pos),
+    /// `nailong(..) { .. }`.
+    Closure(Arc<Function>),
     Negate(Pos, Box<Expr>),
     Not(Pos, Box<Expr>),
     /// `a + b - c`: operators of one precedence, applied left to right.

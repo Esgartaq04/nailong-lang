@@ -1,11 +1,12 @@
 //! Builds the syntax tree: recursive descent, with precedence climbing for
 //! the binary operators.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
-use crate::error::Error;
+use crate::captures::Names;
+use crate::error::{Error, Pos};
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::value::Value;
 
@@ -48,6 +49,8 @@ pub(crate) struct Parser<'a> {
     /// The line of the last token used.
     previous_line: usize,
     depth: usize,
+    /// Of the innermost function being parsed.
+    names: Names<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -59,6 +62,7 @@ impl<'a> Parser<'a> {
             token,
             previous_line: 1,
             depth: 0,
+            names: Names::default(),
         })
     }
 
@@ -104,12 +108,7 @@ impl<'a> Parser<'a> {
                 let message = format!("`{}` is already defined", name.text);
                 return Err(Error::new(name.pos, message));
             }
-            let function = Function {
-                name: name.text.to_string(),
-                name_pos: name.pos,
-                params: self.params()?,
-                body: self.block()?,
-            };
+            let function = self.function(name.text.to_string(), name.pos)?;
             functions.insert(name.text.to_string(), Arc::new(function));
             // The next definition has to start on a new line.
             if self.token.kind != TokenKind::Eof {
@@ -119,14 +118,32 @@ impl<'a> Parser<'a> {
         Ok(Program { functions })
     }
 
+    /// `(params) { body }`, after a function's name or a closure's `nailong`.
+    fn function(&mut self, name: String, name_pos: Pos) -> Result<Function, Error> {
+        let outer = std::mem::take(&mut self.names);
+        let params = self.params()?;
+        let body = self.block()?;
+        let inner = std::mem::replace(&mut self.names, outer);
+        // What this function needs from outside, the one around it reads too.
+        for &free in &inner.free {
+            self.names.read(free);
+        }
+        Ok(Function {
+            name,
+            name_pos,
+            params,
+            captures: inner.free.into_iter().map(Arc::from).collect(),
+            body,
+        })
+    }
+
     fn params(&mut self) -> Result<Vec<String>, Error> {
         self.expect(TokenKind::LeftParen)?;
         let mut params = Vec::new();
-        let mut seen = HashSet::new();
         while self.token.kind != TokenKind::RightParen {
             let param = self.expect(TokenKind::Name)?;
             // `_` ignores an argument, so it may repeat.
-            if param.text != "_" && !seen.insert(param.text) {
+            if !self.names.bind(param.text) && param.text != "_" {
                 let message = format!("`{}` is already defined", param.text);
                 return Err(Error::new(param.pos, message));
             }
@@ -147,6 +164,7 @@ impl<'a> Parser<'a> {
     fn block(&mut self) -> Result<Vec<Line>, Error> {
         self.expect(TokenKind::LeftBrace)?;
         let mut lines = Vec::new();
+        let start = self.names.block_start();
         while self.token.kind != TokenKind::RightBrace {
             lines.push(self.line()?);
             if self.token.kind != TokenKind::RightBrace {
@@ -154,6 +172,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.advance()?;
+        self.names.block_end(start);
         Ok(lines)
     }
 
@@ -162,9 +181,12 @@ impl<'a> Parser<'a> {
             return Ok(Line::Expr(self.expr()?));
         }
         self.advance()?;
-        let name = self.expect(TokenKind::Name)?.text.to_string();
+        let name = self.expect(TokenKind::Name)?.text;
         self.expect(TokenKind::Equals)?;
         let value = self.expr()?;
+        // Bound only now: the value can't see the name it is being given.
+        self.names.bind(name);
+        let name = name.to_string();
         Ok(Line::Let { name, value })
     }
 
@@ -219,11 +241,16 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RightParen)?;
                 inner
             }
-            TokenKind::Name => Expr::Name(self.advance()?.text.to_string(), pos),
-            // Named functions belong to the top level: the error is at the name.
+            TokenKind::Name => {
+                let name = self.advance()?.text;
+                self.names.read(name);
+                Expr::Name(name.to_string(), pos)
+            }
+            // A closure. Named functions belong to the top level, so a name
+            // here is unexpected where the `(` should be.
             TokenKind::Nailong => {
                 self.advance()?;
-                return Err(self.unexpected());
+                Expr::Closure(Arc::new(self.function(String::new(), pos)?))
             }
             _ => Expr::Literal(self.literal()?),
         };
@@ -310,6 +337,7 @@ mod tests {
     use std::thread;
 
     use super::MAX_DEPTH;
+    use crate::ast::{Expr, Line};
 
     /// Parses and drops on a 2 MB thread, as the fuzz target might.
     /// A stack overflow here aborts the whole test run.
@@ -324,7 +352,7 @@ mod tests {
     }
 
     /// Each way of nesting one expression in another: (opening, closing).
-    const NESTING: [(&str, &str); 12] = [
+    const NESTING: [(&str, &str); 15] = [
         ("(", ")"),
         ("-", ""),
         ("not ", ""),
@@ -340,6 +368,10 @@ mod tests {
         ("if true { } else if ", " { }"),
         // The same with blocks, which are deeper than parentheses.
         ("true or true and 1 == 1 + 1 * if true { ", " }"),
+        // Closures, called and not.
+        ("nailong() { ", " }"),
+        ("nailong(a) { ", " }(1)"),
+        ("true or true and 1 == 1 + 1 * nailong() { ", " }"),
     ];
 
     fn nested(open: &str, close: &str, levels: usize) -> String {
@@ -392,5 +424,31 @@ mod tests {
         assert_eq!(parse_line(format!("f{calls}")), Ok(()));
         let arms = "if false { } else ".repeat(100_000);
         assert_eq!(parse_line(format!("{arms}{{ }}")), Ok(()));
+        let body = "let a = a + b\n".repeat(100_000);
+        assert_eq!(parse_line(format!("nailong() {{\n{body}}}")), Ok(()));
+    }
+
+    // What a closure keeps alive can't be seen from a `.nl` program.
+    #[test]
+    fn closures_capture_only_what_they_can_use() {
+        let source = "nailong main() {
+            nailong(p) {
+                let a = a
+                let b = 1
+                if b { let c = 1 }
+                c
+                p
+                nailong(q) { b + d + p + q }
+            }
+        }";
+        let program = crate::parse(source).expect("source parses");
+        let Some([Line::Expr(Expr::Closure(closure))]) =
+            program.functions.get("main").map(|main| &main.body[..])
+        else {
+            panic!("main is one closure");
+        };
+        let mut captures: Vec<&str> = closure.captures.iter().map(|name| &**name).collect();
+        captures.sort();
+        assert_eq!(captures, ["a", "c", "d"]);
     }
 }

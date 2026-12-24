@@ -2,11 +2,12 @@
 
 use std::cmp::Ordering;
 use std::io::Write;
+use std::sync::Arc;
 
 use crate::ast::{BinaryOp, Expr, Function, IfArm, Line, Program};
 use crate::error::{Error, Pos};
 use crate::scope::Variables;
-use crate::value::{Builtin, Value};
+use crate::value::{Builtin, Closure, Value};
 
 /// A call is refused once this much stack is in use. The stack is measured,
 /// because counting calls isn't enough: a call takes more the deeper in
@@ -39,7 +40,7 @@ pub(crate) fn run(program: &Program) -> Result<(), Error> {
         program,
         stack_start: stack_address(),
     };
-    interpreter.call(main, Vec::new(), main.name_pos)?;
+    interpreter.call(main, &[], Vec::new(), main.name_pos)?;
     Ok(())
 }
 
@@ -77,6 +78,7 @@ impl Interpreter<'_> {
         match expr {
             Expr::Literal(value) => Ok(value.clone()),
             Expr::Name(name, pos) => self.read(name, *pos, variables),
+            Expr::Closure(function) => Ok(close(function, variables)),
             Expr::Negate(pos, operand) => self.negate(*pos, operand, variables),
             Expr::Not(pos, operand) => self.not(*pos, operand, variables),
             Expr::Binary(first, rest) => self.chain(first, rest, variables),
@@ -183,18 +185,20 @@ impl Interpreter<'_> {
         args: &[Expr],
         variables: &mut Variables,
     ) -> Result<Value, Error> {
-        match callee {
-            Value::Function(function) => {
-                let values = self.values(args, variables)?;
-                self.call(&function, values, pos)
-            }
+        // Both kinds of Nailong function end in one `call`: in a debug build
+        // each arm that made its own would take more stack at every level.
+        let (function, captured): (&Function, &[_]) = match &callee {
+            Value::Function(function) => (function, &[]),
+            Value::Closure(closure) => (&closure.function, &closure.captured),
             Value::Builtin(builtin) => {
                 let values = self.values(args, variables)?;
-                call_builtin(builtin, &values, pos)
+                return call_builtin(*builtin, &values, pos);
             }
             // Fails before any argument runs.
-            _ => Err(Error::new(pos, "not a function")),
-        }
+            _ => return Err(Error::new(pos, "not a function")),
+        };
+        let values = self.values(args, variables)?;
+        self.call(function, captured, values, pos)
     }
 
     /// The arguments of a call, worked out left to right.
@@ -208,8 +212,15 @@ impl Interpreter<'_> {
         Ok(values)
     }
 
-    /// Runs a function's body. It sees its parameters, not the caller's variables.
-    fn call(&self, function: &Function, args: Vec<Value>, pos: Pos) -> Result<Value, Error> {
+    /// Runs a function's body. It sees what the function captured and its
+    /// parameters, not the caller's variables.
+    fn call(
+        &self,
+        function: &Function,
+        captured: &[(Arc<str>, Value)],
+        args: Vec<Value>,
+        pos: Pos,
+    ) -> Result<Value, Error> {
         if args.len() != function.params.len() {
             return Err(wrong_count(function.params.len(), args.len(), pos));
         }
@@ -218,6 +229,9 @@ impl Interpreter<'_> {
             return Err(Error::new(pos, "too much recursion"));
         }
         let mut variables = Variables::default();
+        for (name, value) in captured {
+            variables.bind(name, value.clone());
+        }
         for (name, value) in function.params.iter().zip(args) {
             variables.bind(name, value);
         }
@@ -244,6 +258,20 @@ impl Interpreter<'_> {
         }
         Ok(Value::Bool(boolean(self.eval(right, variables)?)?))
     }
+}
+
+/// A closure keeps the values its names have now. A name that is not a
+/// variable here is left to mean a top-level function or a built-in.
+fn close(function: &Arc<Function>, variables: &Variables) -> Value {
+    let captured = function
+        .captures
+        .iter()
+        .filter_map(|name| Some((name.clone(), variables.get(name)?.clone())))
+        .collect();
+    Value::Closure(Arc::new(Closure {
+        function: function.clone(),
+        captured,
+    }))
 }
 
 /// The operators that always need both sides.
@@ -358,8 +386,34 @@ mod tests {
             "nailong f() {{ {open}f(){close} }}
              nailong main() {{ f() }}"
         );
-        for source in [nested_calls(u32::MAX), deepest] {
+        // The same with blocks, whose frames are the heaviest per level.
+        let open = "if true { false or true and 1 == 1 + 1 * ".repeat(254);
+        let close = " }".repeat(254);
+        let blocks = format!(
+            "nailong f() {{ {open}f(){close} }}
+             nailong main() {{ f() }}"
+        );
+        // Every level wraps one more closure, so a long chain is freed where
+        // the stack is at its fullest.
+        let wrapping = "nailong f(c) { f(nailong() { c }) }
+                        nailong main() { f(nil) }";
+        for source in [nested_calls(u32::MAX), deepest, blocks, wrapping.into()] {
             let error = run(&source).unwrap_err();
+            assert!(error.ends_with("too much recursion"), "{error}");
+        }
+    }
+
+    // Halving keeps the recursion shallow while the chain grows long.
+    #[test]
+    fn calling_a_deeply_wrapped_closure_does_not_crash() {
+        let source = "nailong wrap(f, n) {
+                          if n == 1 { nailong() { f() } } else {
+                              wrap(wrap(f, n / 2), n - n / 2)
+                          }
+                      }
+                      nailong main() { wrap(nailong() { 1 }, 200000)() }";
+        // Whether it fits depends on the build.
+        if let Err(error) = run(source) {
             assert!(error.ends_with("too much recursion"), "{error}");
         }
     }

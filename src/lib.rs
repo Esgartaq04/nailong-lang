@@ -1,6 +1,7 @@
 //! The Nailong engine: `parse` turns source text into a `Program`, `run` runs it.
 
 mod ast;
+mod captures;
 mod error;
 mod interp;
 mod lexer;
