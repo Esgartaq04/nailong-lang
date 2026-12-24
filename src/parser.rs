@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{BinaryOp, Expr, Function, Program};
+use crate::ast::{BinaryOp, Expr, Function, Line, Program};
 use crate::error::Error;
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::value::Value;
@@ -83,13 +83,7 @@ impl<'a> Parser<'a> {
 
     pub fn program(mut self) -> Result<Program, Error> {
         let mut functions = HashMap::new();
-        loop {
-            if self.token.kind == TokenKind::Newline {
-                self.advance()?;
-            }
-            if self.token.kind == TokenKind::Eof {
-                return Ok(Program { functions });
-            }
+        while self.token.kind != TokenKind::Eof {
             self.expect(TokenKind::Nailong)?;
             let name = self.expect(TokenKind::Name)?;
             if functions.contains_key(name.text) {
@@ -102,7 +96,12 @@ impl<'a> Parser<'a> {
                 body: self.block()?,
             };
             functions.insert(name.text.to_string(), function);
+            // The next definition has to start on a new line.
+            if self.token.kind != TokenKind::Eof {
+                self.expect(TokenKind::Newline)?;
+            }
         }
+        Ok(Program { functions })
     }
 
     fn params(&mut self) -> Result<Vec<String>, Error> {
@@ -123,17 +122,28 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
-    fn block(&mut self) -> Result<Vec<Expr>, Error> {
+    fn block(&mut self) -> Result<Vec<Line>, Error> {
         self.expect(TokenKind::LeftBrace)?;
         let mut lines = Vec::new();
         while self.token.kind != TokenKind::RightBrace {
-            lines.push(self.expr()?);
+            lines.push(self.line()?);
             if self.token.kind != TokenKind::RightBrace {
                 self.expect(TokenKind::Newline)?;
             }
         }
         self.advance()?;
         Ok(lines)
+    }
+
+    fn line(&mut self) -> Result<Line, Error> {
+        if self.token.kind != TokenKind::Let {
+            return Ok(Line::Expr(self.expr()?));
+        }
+        self.advance()?;
+        let name = self.expect(TokenKind::Name)?.text.to_string();
+        self.expect(TokenKind::Equals)?;
+        let value = self.expr()?;
+        Ok(Line::Let { name, value })
     }
 
     fn expr(&mut self) -> Result<Expr, Error> {
@@ -188,8 +198,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Name => {
                 let name = self.advance()?.text.to_string();
-                let args = self.args()?;
-                Expr::Call { name, pos, args }
+                if self.token.kind == TokenKind::LeftParen {
+                    let args = self.args()?;
+                    Expr::Call { name, pos, args }
+                } else {
+                    Expr::Name(name, pos)
+                }
             }
             _ => Expr::Literal(self.literal()?),
         };
@@ -277,6 +291,25 @@ mod tests {
                 let error = parse_line(nested(open, close, levels)).unwrap_err();
                 assert!(error.ends_with("nested too deeply"), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn keywords_are_not_names() {
+        let keywords = "nailong baobaolong let if else match true false nil and or not";
+        for keyword in keywords.split(' ') {
+            let error = parse_line(format!("let {keyword} = 1")).unwrap_err();
+            assert_eq!(error, format!("2:5: unexpected `{keyword}`"));
+        }
+    }
+
+    // A `.nl` program can't check this: git keeps their line endings as LF.
+    #[test]
+    fn end_of_line_errors_ignore_the_line_ending() {
+        for ending in ["\n", "\r\n"] {
+            let source = ["nailong main() {", "let x", "}"].join(ending);
+            let error = crate::parse(&source).unwrap_err().to_string();
+            assert_eq!(error, "2:6: unexpected end of line", "{ending:?}");
         }
     }
 

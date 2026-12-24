@@ -15,13 +15,23 @@ pub struct Program {
 pub(crate) struct Function {
     pub name_pos: Pos,
     pub params: Vec<String>,
-    pub body: Vec<Expr>,
+    pub body: Vec<Line>,
+}
+
+/// One line of a block. `let` is here and not in `Expr`, so it can't be nested
+/// inside another expression.
+#[derive(Debug)]
+pub(crate) enum Line {
+    Let { name: String, value: Expr },
+    Expr(Expr),
 }
 
 /// Each `Pos` is where an error about that node is reported.
 #[derive(Debug)]
 pub(crate) enum Expr {
     Literal(Value),
+    /// Reading a variable.
+    Name(String, Pos),
     Negate(Pos, Box<Expr>),
     Not(Pos, Box<Expr>),
     /// `a + b - c`: operators of one precedence, applied left to right.

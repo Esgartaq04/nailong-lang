@@ -1,11 +1,16 @@
 //! Walks the syntax tree and runs it.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::io::Write;
 
-use crate::ast::{BinaryOp, Expr, Program};
+use crate::ast::{BinaryOp, Expr, Line, Program};
 use crate::error::{Error, Pos};
 use crate::value::Value;
+
+/// The values of the variables that can be seen. A `let` that reuses a name
+/// replaces the entry: nothing can still see the old variable.
+type Variables = HashMap<String, Value>;
 
 /// Calls `main`.
 pub(crate) fn run(program: &Program) -> Result<(), Error> {
@@ -16,42 +21,69 @@ pub(crate) fn run(program: &Program) -> Result<(), Error> {
     if !main.params.is_empty() {
         return Err(Error::new(main.name_pos, "main takes no arguments"));
     }
+    let mut variables = Variables::new();
     for line in &main.body {
-        eval(line)?;
+        match line {
+            Line::Let { name, value } => {
+                // Worked out first, so `let x = x + 1` reads the old `x`.
+                let value = eval(value, &variables)?;
+                // `_` is never bound, so reading it stays an undefined name.
+                if name != "_" {
+                    variables.insert(name.clone(), value);
+                }
+            }
+            Line::Expr(expr) => {
+                eval(expr, &variables)?;
+            }
+        }
     }
     Ok(())
 }
 
-fn eval(expr: &Expr) -> Result<Value, Error> {
+fn eval(expr: &Expr, variables: &Variables) -> Result<Value, Error> {
     match expr {
         Expr::Literal(value) => Ok(value.clone()),
-        Expr::Negate(pos, operand) => match eval(operand)? {
+        Expr::Name(name, pos) => variables
+            .get(name)
+            .cloned()
+            .ok_or_else(|| undefined(name, *pos)),
+        Expr::Negate(pos, operand) => match eval(operand, variables)? {
             Value::Int(number) => number
                 .checked_neg()
                 .map(Value::Int)
                 .ok_or_else(|| Error::new(*pos, "integer overflow")),
             _ => Err(Error::new(*pos, "type error: `-` needs an integer")),
         },
-        Expr::Not(pos, operand) => match eval(operand)? {
+        Expr::Not(pos, operand) => match eval(operand, variables)? {
             Value::Bool(boolean) => Ok(Value::Bool(!boolean)),
             _ => Err(Error::new(*pos, "type error: `not` needs true or false")),
         },
         Expr::Binary(first, rest) => {
-            let mut value = eval(first)?;
+            let mut value = eval(first, variables)?;
             for (op, pos, right) in rest {
                 value = match op {
-                    BinaryOp::And | BinaryOp::Or => logic(*op, *pos, value, right)?,
-                    _ => binary(*op, *pos, value, eval(right)?)?,
+                    BinaryOp::And | BinaryOp::Or => logic(*op, *pos, value, right, variables)?,
+                    _ => binary(*op, *pos, value, eval(right, variables)?)?,
                 };
             }
             Ok(value)
         }
-        Expr::Call { name, pos, args } => call(name, *pos, args),
+        Expr::Call { name, pos, args } => call(name, *pos, args, variables),
     }
 }
 
+fn undefined(name: &str, pos: Pos) -> Error {
+    Error::new(pos, format!("undefined name `{name}`"))
+}
+
 /// `and` and `or`, which look at the right side only when they have to.
-fn logic(op: BinaryOp, pos: Pos, left: Value, right: &Expr) -> Result<Value, Error> {
+fn logic(
+    op: BinaryOp,
+    pos: Pos,
+    left: Value,
+    right: &Expr,
+    variables: &Variables,
+) -> Result<Value, Error> {
     let boolean = |value| match value {
         Value::Bool(boolean) => Ok(boolean),
         _ => Err(Error::new(pos, "type error: expected true or false")),
@@ -61,7 +93,7 @@ fn logic(op: BinaryOp, pos: Pos, left: Value, right: &Expr) -> Result<Value, Err
     if left == (op == BinaryOp::Or) {
         return Ok(Value::Bool(left));
     }
-    Ok(Value::Bool(boolean(eval(right)?)?))
+    Ok(Value::Bool(boolean(eval(right, variables)?)?))
 }
 
 /// The operators that always need both sides.
@@ -114,11 +146,18 @@ fn arithmetic(op: BinaryOp, pos: Pos, left: i64, right: i64) -> Result<Value, Er
 }
 
 /// Only the built-ins `print` and `str` can be called so far.
-fn call(name: &str, pos: Pos, args: &[Expr]) -> Result<Value, Error> {
-    if !matches!(name, "print" | "str") {
-        return Err(Error::new(pos, format!("undefined name `{name}`")));
+fn call(name: &str, pos: Pos, args: &[Expr], variables: &Variables) -> Result<Value, Error> {
+    // A variable hides a built-in of the same name, and none holds a function yet.
+    if variables.contains_key(name) {
+        return Err(Error::new(pos, "not a function"));
     }
-    let values = args.iter().map(eval).collect::<Result<Vec<_>, _>>()?;
+    if !matches!(name, "print" | "str") {
+        return Err(undefined(name, pos));
+    }
+    let values = args
+        .iter()
+        .map(|arg| eval(arg, variables))
+        .collect::<Result<Vec<_>, _>>()?;
     let [value] = values.as_slice() else {
         let message = format!("expected 1 arguments, got {}", values.len());
         return Err(Error::new(pos, message));

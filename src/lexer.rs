@@ -14,12 +14,15 @@ pub(crate) enum TokenKind {
 
     // Keywords
     Nailong,
+    Let,
     True,
     False,
     Nil,
     And,
     Or,
     Not,
+    /// A keyword whose feature isn't built yet. It still can't be used as a name.
+    Reserved,
 
     // Punctuation and operators
     LeftParen,
@@ -32,6 +35,7 @@ pub(crate) enum TokenKind {
     Star,
     Slash,
     Percent,
+    Equals,
     EqualEqual,
     BangEqual,
     Less,
@@ -60,12 +64,22 @@ impl TokenKind {
                 | Star
                 | Slash
                 | Percent
+                | Equals
                 | EqualEqual
                 | BangEqual
                 | Less
                 | LessEqual
                 | Greater
                 | GreaterEqual
+        )
+    }
+
+    /// Whether an expression can end with this token.
+    fn ends_value(&self) -> bool {
+        use TokenKind::*;
+        matches!(
+            self,
+            Int(_) | Str(_) | Name | True | False | Nil | RightParen | RightBrace
         )
     }
 }
@@ -87,6 +101,8 @@ pub(crate) struct Lexer<'a> {
     brackets: Vec<char>,
     /// False where a newline would be ignored, as at the start of the file.
     newline_counts: bool,
+    /// Whether the last token ended a value, which makes a `-` after it binary.
+    after_value: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -97,6 +113,7 @@ impl<'a> Lexer<'a> {
             pos: Pos::START,
             brackets: Vec::new(),
             newline_counts: false,
+            after_value: false,
         }
     }
 
@@ -111,7 +128,9 @@ impl<'a> Lexer<'a> {
         if c == '\n' {
             self.pos.line += 1;
             self.pos.col = 1;
-        } else {
+        // The `\r` of a Windows line ending takes no column, so errors at the
+        // end of a line are in the same place as with `\n` alone.
+        } else if !(c == '\r' && self.peek() == Some('\n')) {
             self.pos.col += 1;
         }
         Some(c)
@@ -182,6 +201,7 @@ impl<'a> Lexer<'a> {
                 '/' => TokenKind::Slash,
                 '%' => TokenKind::Percent,
                 '=' if self.eat('=') => TokenKind::EqualEqual,
+                '=' => TokenKind::Equals,
                 '!' if self.eat('=') => TokenKind::BangEqual,
                 '<' if self.eat('=') => TokenKind::LessEqual,
                 '<' => TokenKind::Less,
@@ -200,18 +220,24 @@ impl<'a> Lexer<'a> {
                     self.eat_while(|c| c.is_ascii_alphanumeric() || c == '_');
                     match consumed(start, self.rest) {
                         "nailong" => TokenKind::Nailong,
+                        "let" => TokenKind::Let,
                         "true" => TokenKind::True,
                         "false" => TokenKind::False,
                         "nil" => TokenKind::Nil,
                         "and" => TokenKind::And,
                         "or" => TokenKind::Or,
                         "not" => TokenKind::Not,
+                        // `xiao` and `qi` are not here: each word alone is an ordinary name.
+                        "baobaolong" | "if" | "else" | "match" => TokenKind::Reserved,
                         _ => TokenKind::Name,
                     }
                 }
                 _ => return Err(Error::new(pos, format!("unexpected character {c:?}"))),
             };
-            self.newline_counts = !kind.continues_line();
+            // Only a binary operator carries a line on, so a unary `-` doesn't.
+            let unary_minus = kind == TokenKind::Minus && !self.after_value;
+            self.newline_counts = unary_minus || !kind.continues_line();
+            self.after_value = kind.ends_value();
             return Ok(Token {
                 kind,
                 pos,
